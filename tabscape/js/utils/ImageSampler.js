@@ -105,6 +105,11 @@ class ImageSampler {
   loadMedia(source) {
     return new Promise((resolve, reject) => {
       this.clearMedia();
+      // Identity of the loaded file, so other samplers can tell they show the
+      // same media (used by the HTML export to store a shared map once).
+      this.sourceKey = source instanceof File
+        ? ['file', source.name, source.size, source.lastModified].join('|')
+        : (typeof source === 'string' ? 'url|' + source : null);
 
       let fileType = '';
       let url = '';
@@ -344,6 +349,8 @@ class ImageSampler {
   seek(time) {
     if (this.video) {
       this.video.time(time);
+      // Locked videos follow each other's seeks
+      if (typeof videoSync !== 'undefined' && videoSync) videoSync.onSeek(this, time);
       // When paused, the draw loop won't naturally pick up the new frame.
       // Listen for the browser's seeked event, then force a buffer refresh.
       const elt = this.video.elt;
@@ -403,27 +410,43 @@ class ImageSampler {
   }
 
   /**
-   * Linear map from canvas-relative raw UV (0..1 = layout) to normalized
-   * image coordinates (0..1 = image) for the current transform and mapping
-   * mode (rotation ignored). Returns { au, bu, av, bv }: X = au * raw + bu.
+   * Transformed canvas UV → unbounded normalized image coords (0..1 = image)
+   * for the current mapping mode. Writes into out[0], out[1].
    */
-  _rawToImageAxes() {
-    const sx = this._scaleX / 100, sy = this._scaleY / 100;
-    // u = (raw - 0.5) / sx + 0.5 - (posX - 50) / 100
-    let au = 1 / sx, bu = 0.5 - 0.5 / sx - (this._positionX - 50) / 100;
-    let av = 1 / sy, bv = 0.5 - 0.5 / sy - (this._positionY - 50) / 100;
+  _toImageCoords(u, v, out) {
     if (this.mappingMode === 'fit' && this._bufferWidth && this._bufferHeight) {
       const imgAspect = this._bufferWidth / this._bufferHeight;
       const cAspect = this._canvasAspect || 1;
       if (imgAspect > cAspect) {
-        const vScale = cAspect / imgAspect, offV = (1 - vScale) / 2;
-        av /= vScale; bv = (bv - offV) / vScale;
+        const vScale = cAspect / imgAspect;
+        v = (v - (1 - vScale) / 2) / vScale;
       } else {
-        const uScale = imgAspect / cAspect, offU = (1 - uScale) / 2;
-        au /= uScale; bu = (bu - offU) / uScale;
+        const uScale = imgAspect / cAspect;
+        u = (u - (1 - uScale) / 2) / uScale;
       }
     }
-    return { au, bu, av, bv };
+    out[0] = u; out[1] = v;
+    return out;
+  }
+
+  /**
+   * Repeat unit for Global Scale copies, in image coords: bounding box of
+   * the canvas (layout) unioned with the image. Cached per transform.
+   */
+  _getWrapTile() {
+    const key = `${this._positionX}|${this._positionY}|${this._scaleX}|${this._scaleY}|${this._rotation}|${this._canvasAspect}|${this._bufferWidth}|${this._bufferHeight}|${this.mappingMode}`;
+    if (this._wrapTileKey === key) return this._wrapTile;
+    let u0 = 0, u1 = 1, v0 = 0, v1 = 1;
+    const out = [0, 0];
+    for (const [cu, cv] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const t = this._transformUV(cu, cv);
+      this._toImageCoords(t.u, t.v, out);
+      u0 = Math.min(u0, out[0]); u1 = Math.max(u1, out[0]);
+      v0 = Math.min(v0, out[1]); v1 = Math.max(v1, out[1]);
+    }
+    this._wrapTile = { u0, pu: u1 - u0, v0, pv: v1 - v0 };
+    this._wrapTileKey = key;
+    return this._wrapTile;
   }
 
   setTransform(posX, posY, scaleX, scaleY, rotation) {
@@ -473,9 +496,11 @@ class ImageSampler {
       const rad = this._rotation * Math.PI / 180;
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
-      const cx = u - 0.5;
+      // Rotate in aspect-corrected space so non-square canvases don't shear
+      const aspect = this._canvasAspect || 1;
+      const cx = (u - 0.5) * aspect;
       const cy = v - 0.5;
-      u = cx * cos + cy * sin + 0.5;
+      u = (cx * cos + cy * sin) / aspect + 0.5;
       v = -cx * sin + cy * cos + 0.5;
     }
 
@@ -541,6 +566,21 @@ class ImageSampler {
     const h = this._bufferHeight;
     let x, y;
 
+    // Global Scale copies: wrap into the repeat unit instead of clipping
+    if (this._wrapCopies && this.mappingMode !== 'tile') {
+      const c = this._toImageCoords(u, v, this._wrapOut || (this._wrapOut = [0, 0]));
+      const t = this._getWrapTile();
+      const X = t.u0 + (((c[0] - t.u0) % t.pu) + t.pu) % t.pu;
+      const Y = t.v0 + (((c[1] - t.v0) % t.pv) + t.pv) % t.pv;
+      if (X < 0 || X > 1 || Y < 0 || Y > 1) return null;
+      return this._getPixelFromBuffer(X * (w - 1), Y * (h - 1));
+    }
+
+    // Outside the image there is nothing to sample (except tile, which wraps).
+    // Without this, _getPixelFromBuffer clamps to the edge pixels and smears
+    // the image's border rows/columns across the rest of the canvas.
+    if (this.mappingMode !== 'tile' && (u < 0 || u > 1 || v < 0 || v > 1)) return null;
+
     switch (this.mappingMode) {
       case 'stretch':
         x = u * (w - 1);
@@ -600,6 +640,21 @@ class ImageSampler {
   }
 
   /**
+   * For video sources, copy the current frame into the pixel buffer when the
+   * playhead has moved. Call once per render frame before sampling.
+   */
+  refreshVideoFrame() {
+    if (!this.isVideo) return;
+    const currentTime = this.getVideoTime();
+    const delta = Math.abs(currentTime - this._lastFrameTime);
+    if (delta > 0.016 || !this._pixelBuffer) {
+      this.updateVideoBuffer();
+      this._cacheValid = false;
+      this._lastFrameTime = currentTime;
+    }
+  }
+
+  /**
    * Pre-cache colors for the entire grid (optimized batch sampling)
    */
   cacheGridColors(cols, rows, canvasWidth, canvasHeight) {
@@ -615,16 +670,7 @@ class ImageSampler {
     }
 
     // For video, update pixel buffer and invalidate cache each frame
-    if (this.isVideo) {
-      const currentTime = this.getVideoTime();
-      const delta = Math.abs(currentTime - this._lastFrameTime);
-      const needsUpdate = delta > 0.016 || !this._pixelBuffer;
-      if (needsUpdate) {
-        this.updateVideoBuffer();
-        this._cacheValid = false;
-        this._lastFrameTime = currentTime;
-      }
-    }
+    this.refreshVideoFrame();
 
     // Check if hueOffset changed (invalidate cache if so)
     const curHueOffset = (typeof stateManager !== 'undefined' ? stateManager.get('imageHueOffset') : 0) || 0;
@@ -653,15 +699,6 @@ class ImageSampler {
     const w = this._bufferWidth;
     const h = this._bufferHeight;
 
-    // Global Scale copies: repeat unit = union of canvas and image extents
-    let wrapAxes = null, tu0 = 0, tup = 1, tv0 = 0, tvp = 1;
-    if (this._wrapCopies && this.mappingMode !== 'tile') {
-      wrapAxes = this._rawToImageAxes();
-      const { au, bu, av, bv } = wrapAxes;
-      tu0 = Math.min(0, bu); tup = Math.max(1, au + bu) - tu0;
-      tv0 = Math.min(0, bv); tvp = Math.max(1, av + bv) - tv0;
-    }
-
     for (let row = 0; row < rows; row++) {
       const gridV = rows > 1 ? row / (rows - 1) : 0.5;
 
@@ -681,25 +718,12 @@ class ImageSampler {
         let x, y;
         let valid = true;
 
-        if (wrapAxes) {
-          let X = wrapAxes.au * rawU + wrapAxes.bu;
-          let Y = wrapAxes.av * rawV + wrapAxes.bv;
-          X = tu0 + (((X - tu0) % tup) + tup) % tup;
-          Y = tv0 + (((Y - tv0) % tvp) + tvp) % tvp;
-          if (X < 0 || X > 1 || Y < 0 || Y > 1) valid = false;
-          x = X * (w - 1);
-          y = Y * (h - 1);
-        }
-
         // Check bounds after transform (except tile mode which wraps)
-        if (!wrapAxes && this.mappingMode !== 'tile' && (u < 0 || u > 1 || v < 0 || v > 1)) {
+        if (this.mappingMode !== 'tile' && (u < 0 || u > 1 || v < 0 || v > 1)) {
           valid = false;
         }
 
-        switch (wrapAxes ? 'wrapped' : this.mappingMode) {
-          case 'wrapped':
-            break;
-
+        switch (this.mappingMode) {
           case 'stretch':
             x = u * (w - 1);
             y = v * (h - 1);
@@ -1310,3 +1334,4 @@ class ImageSampler {
 let imageSampler = null;
 let scaleVideoSampler = null;
 let maskSampler = null;
+let displaceSampler = null;

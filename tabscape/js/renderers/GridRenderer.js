@@ -111,7 +111,7 @@ class GridRenderer {
    * Always keyed to the live preview so export renders (same layout, other
    * resolution) index the same per-cell arrays.
    */
-  _getWorldDims(state) {
+  _getWorldDims(state, coreOnly = false) {
     const p = this.p;
     const cols = state.gridDensity || 60;
     const canvasW = p.width, canvasH = p.height;
@@ -121,7 +121,7 @@ class GridRenderer {
     const cubeW = cubeH * 4;
     const sp = cubeH * 0.1;
     const rows = Math.ceil(layoutH / (cubeH + sp)) + 1;
-    const s = this._getGlobalScale(state);
+    const s = coreOnly ? 1 : this._getGlobalScale(state);
     const tiled = s < 0.999;
     let padL = 0, padR = 0, padT = 0, padB = 0;
     if (tiled) {
@@ -280,6 +280,7 @@ class GridRenderer {
    * deterministic and resolution-independent.
    */
   updateForExport(frameDuration) {
+    this._exportFrameDt = frameDuration;
     this._updateCore(frameDuration);
   }
 
@@ -359,6 +360,206 @@ class GridRenderer {
    */
   _smooth(key, rawValue) {
     return this._smoothState[key] != null ? this._smoothState[key] : rawValue;
+  }
+
+  /**
+   * Sample the displacement map for every cell.
+   * The map is placed exactly like a custom mask (fit to the layout, then
+   * offset/zoomed by its own Position/Scale). Returns null when inactive,
+   * otherwise { values, dx, dy, ds }: per-cell map values (0-1) and the
+   * offset (layout px) / scale delta applied at value 1.
+   */
+  _computeDisplacement(state, cols, rows, posX, posY, cubeW, cubeH, gridOffsetX, gridOffsetY, totalW, totalH, refW, refH, world = null) {
+    if (!this._displaceProcessor) return null;
+    if (typeof displaceSampler === 'undefined' || !displaceSampler || !displaceSampler.hasImage()) return null;
+    const amountX = state.displaceAmountX ?? 0;
+    const amountY = state.displaceAmountY ?? 0;
+    const amountScale = state.displaceAmountScale ?? 0;
+    if (!amountX && !amountY && !amountScale) return null;
+
+    const refScale = state.displaceScale ?? 100;
+    displaceSampler.setTransform(50 - (state.displacePositionX ?? 0), 50 - (state.displacePositionY ?? 0), refScale, refScale, 0);
+    // `world` (Global Scale): extend the cell→UV viewport over the world grid
+    // and repeat the map around the composition.
+    const vTW = Math.max(1, totalW - cubeW), vTH = Math.max(1, totalH - cubeH);
+    const w = world || { preU: 0, preV: 0, extU: 1, extV: 1, wrap: false };
+    if (displaceSampler.setWrapCopies) displaceSampler.setWrapCopies(!!w.wrap);
+    displaceSampler.setGridViewport(gridOffsetX + cubeW / 2 - w.preU * vTW, gridOffsetY + cubeH / 2 - w.preV * vTH,
+      vTW * w.extU, vTH * w.extV, refW, refH);
+    let values = this._displaceProcessor.computeCustomMask(
+      cols, rows, posX, posY, cubeW, cubeH, refW, refH, displaceSampler,
+      state.displaceChannel || 'luminance', !!state.displaceInvert,
+      (state.displaceSoftness ?? 0) / 100, null, 0
+    );
+    // HTML export bake: keep the raw map values; the export runtime applies
+    // Smooth Reaction / Spread live. Skipping them here also leaves the live
+    // reaction state untouched.
+    if (this._bakeCapture) {
+      const pxScale0 = refW > 0 ? refW / 1400 : 1;
+      this._bakeCapture.disp = {
+        raw: Float32Array.from(values.subarray ? values.subarray(0, cols * rows) : values.slice(0, cols * rows)),
+        dx: amountX * pxScale0, dy: amountY * pxScale0, ds: amountScale / 100,
+        radius: (state.displaceReactionRadius ?? 0) * pxScale0,
+      };
+      return null;
+    }
+    if (state.displaceSmooth) {
+      values = this._applyDisplaceReaction(values, state);
+      const radius = (state.displaceReactionRadius ?? 0) * (refW > 0 ? refW / 1400 : 1);
+      if (radius > 0) values = this._spreadDisplaceReaction(values, cols, rows, posX, posY, radius, (state.displaceReactionSpread ?? 100) / 100);
+    }
+    // Offsets are authored against a 1400px-wide layout so the look holds
+    // when the window (or export size) changes.
+    const pxScale = refW > 0 ? refW / 1400 : 1;
+    return { values, dx: amountX * pxScale, dy: amountY * pxScale, ds: amountScale / 100 };
+  }
+
+  /**
+   * Smooth reaction mode for displacement. Per cell:
+   *  - when the map value rises to the Threshold (while armed), the cell
+   *    eases up to the full slider amount over Reaction Time,
+   *  - then eases back to rest over 3x Reaction Time, even if the map stays bright,
+   *  - it re-arms only after the map value drops 0.2 (20% of the 0-1 range)
+   *    below the value that triggered it.
+   * Easing follows the Opera motion system: rise `appear`, return `standard`.
+   * Returns a per-cell envelope (0-1) used in place of the raw map values.
+   */
+  _applyDisplaceReaction(values, state) {
+    const n = values.length;
+    let r = this._dispReact;
+    if (!r || r.n !== n) {
+      r = this._dispReact = {
+        n,
+        env: new Float32Array(n),
+        phase: new Uint8Array(n),      // 0 rest, 1 rising, 2 falling
+        prog: new Float32Array(n),
+        from: new Float32Array(n),
+        trig: new Float32Array(n),
+        armed: new Uint8Array(n).fill(1),
+        lastTime: null
+      };
+    }
+
+    // Frame time: exact frame duration while exporting, wall clock otherwise
+    const now = performance.now();
+    let dt = this._exportInProgress && this._exportFrameDt
+      ? this._exportFrameDt
+      : (r.lastTime == null ? 0 : (now - r.lastTime) / 1000);
+    r.lastTime = now;
+    dt = Math.max(0, Math.min(dt, 0.25));
+
+    const rise = Math.max(0.05, parseFloat(state.displaceReactionTime) || 0.5);
+    const fall = rise * 3;
+    const threshold = (state.displaceThreshold ?? 50) / 100;
+    // Opera motion easing: reacting to an appearance = `appear`,
+    // returning to rest = `standard` (ordinary movement / retreat).
+    const easeRise = GridRenderer.OPERA_EASE.appear;
+    const easeFall = GridRenderer.OPERA_EASE.standard;
+    const { env, phase, prog, from, trig, armed } = r;
+
+    for (let i = 0; i < n; i++) {
+      const v = values[i];
+      if (!armed[i] && v <= Math.max(0, trig[i] - 0.2)) armed[i] = 1;
+      if (armed[i] && v >= threshold) {
+        armed[i] = 0;
+        trig[i] = v;
+        phase[i] = 1;
+        prog[i] = 0;
+        from[i] = env[i];
+      }
+      if (phase[i] === 1) {
+        prog[i] += dt / rise;
+        if (prog[i] >= 1) {
+          env[i] = 1;
+          phase[i] = 2;
+          prog[i] = 0;
+          from[i] = 1;
+        } else {
+          env[i] = from[i] + (1 - from[i]) * easeRise(prog[i]);
+        }
+      } else if (phase[i] === 2) {
+        prog[i] += dt / fall;
+        if (prog[i] >= 1) {
+          env[i] = 0;
+          phase[i] = 0;
+        } else {
+          env[i] = from[i] * (1 - easeFall(prog[i]));
+        }
+      }
+    }
+    return env;
+  }
+
+  /**
+   * Spread each reacting tab's envelope to its neighbours within `radius`
+   * (layout px), weighted by distance: full strength up to radius*(1-spread),
+   * then a smooth falloff to 0 at the radius. Overlapping reactions take the
+   * strongest value (no summing). Cells whose neighbours all react at least
+   * as strongly are skipped: their contribution is covered by the neighbours.
+   */
+  _spreadDisplaceReaction(env, cols, rows, posX, posY, radius, spread) {
+    const n = env.length;
+    if (cols < 2 || rows < 2 || n !== cols * rows) return env;
+    const stepX = Math.abs(posX[1] - posX[0]) || 1;
+    const stepY = Math.abs(posY[cols] - posY[0]) || 1;
+    const rowShift = posX[cols] - posX[0]; // odd-row brick offset
+
+    // Kernel per source-row parity: [dRow, dCol, weight] triples
+    const key = [radius.toFixed(2), spread.toFixed(3), stepX.toFixed(3), stepY.toFixed(3), rowShift.toFixed(3)].join('|');
+    if (!this._dispKernel || this._dispKernel.key !== key) {
+      const inner = radius * (1 - spread);
+      const falloff = Math.max(1e-6, radius - inner);
+      const weight = (d) => {
+        if (d <= inner) return 1;
+        const t = Math.min(1, (radius - d) / falloff);
+        return t * t * (3 - 2 * t);
+      };
+      const kr = Math.ceil(radius / stepY), kc = Math.ceil(radius / stepX) + 1;
+      const kernels = [[], []];
+      for (let parity = 0; parity < 2; parity++) {
+        for (let dr = -kr; dr <= kr; dr++) {
+          const targetOdd = ((parity + dr) % 2 + 2) % 2;
+          const shift = (targetOdd ? rowShift : 0) - (parity ? rowShift : 0);
+          for (let dc = -kc; dc <= kc; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const d = Math.hypot(dc * stepX + shift, dr * stepY);
+            if (d >= radius) continue;
+            const w = weight(d);
+            if (w > 0.001) kernels[parity].push(dr, dc, w);
+          }
+        }
+      }
+      this._dispKernel = { key, kernels };
+    }
+    const kernels = this._dispKernel.kernels;
+
+    if (!this._dispSpreadOut || this._dispSpreadOut.length !== n) this._dispSpreadOut = new Float32Array(n);
+    const out = this._dispSpreadOut;
+    out.set(env);
+
+    for (let row = 0; row < rows; row++) {
+      const base = row * cols;
+      const k = kernels[row & 1];
+      // brick neighbours on the rows above/below sit at col and col +/- 1
+      for (let col = 0; col < cols; col++) {
+        const e = env[base + col];
+        if (e <= 0.001) continue;
+        if (row > 0 && row < rows - 1 && col > 0 && col < cols - 1 &&
+            env[base + col - 1] >= e && env[base + col + 1] >= e &&
+            env[base - cols + col - 1] >= e && env[base - cols + col] >= e && env[base - cols + col + 1] >= e &&
+            env[base + cols + col - 1] >= e && env[base + cols + col] >= e && env[base + cols + col + 1] >= e) {
+          continue;
+        }
+        for (let j = 0; j < k.length; j += 3) {
+          const r = row + k[j], c = col + k[j + 1];
+          if (r < 0 || r >= rows || c < 0 || c >= cols) continue;
+          const v = e * k[j + 2];
+          const idx = r * cols + c;
+          if (v > out[idx]) out[idx] = v;
+        }
+      }
+    }
+    return out;
   }
 
   _getMaskEvolutionPhase(state) {
@@ -725,7 +926,7 @@ class GridRenderer {
       const texPosX = 50 - (state.texturePositionX ?? 0);
       const texPosY = 50 - (state.texturePositionY ?? 0);
       const texScale = state.textureScale ?? 100;
-      imageSampler.setTransform(texPosX, texPosY, texScale, texScale, 0);
+      imageSampler.setTransform(texPosX, texPosY, texScale, texScale, state.textureRotation ?? 0);
       imageSampler.setGridViewport(offsetX, offsetY, totalWidth, totalHeight, canvasWidth, canvasHeight);
       imageSampler.cacheGridColors(cols, rows, canvasWidth, canvasHeight);
     }
@@ -769,14 +970,18 @@ class GridRenderer {
       const maskPosX = syncMask ? (state.texturePositionX ?? 0) : (state.maskPositionX ?? 0);
       const maskPosY = syncMask ? (state.texturePositionY ?? 0) : (state.maskPositionY ?? 0);
       const maskScale = syncMask ? (state.textureScale ?? 100) : (state.maskScale ?? 100);
-      maskSampler.setTransform(50 - maskPosX, 50 - maskPosY, maskScale, maskScale, 0);
+      const maskRotation = syncMask ? (state.textureRotation ?? 0) : (state.maskRotation ?? 0);
+      maskSampler.setTransform(50 - maskPosX, 50 - maskPosY, maskScale, maskScale, maskRotation);
       maskSampler.setGridViewport(offsetX + cubeWidth / 2, offsetY + cubeHeight / 2, Math.max(1, totalWidth - cubeWidth), Math.max(1, totalHeight - cubeHeight), canvasWidth, canvasHeight);
       maskValues = this._maskProcessor.computeCustomMask(
         cols, rows, posX, posY, cubeWidth, cubeHeight,
         canvasWidth, canvasHeight, maskSampler, channel, maskInvert,
-        (state.maskSoftness ?? 0) / 100
+        (state.maskSoftness ?? 0) / 100, state, this._getMaskEvolutionPhase(state)
       );
     }
+
+    const disp = this._computeDisplacement(state, cols, rows, posX, posY, cubeWidth, cubeHeight,
+      offsetX, offsetY, totalWidth, totalHeight, canvasWidth, canvasHeight);
 
     // Compute the actual bounding box of the grid, including overshoot from
     // motion scaling (cells can grow up to ~motionScaleMax). The grid is often
@@ -830,6 +1035,17 @@ class GridRenderer {
           imageScale *= maskValues[index];
         }
 
+        // Displacement map
+        let dispX = 0, dispY = 0;
+        if (disp) {
+          const d = disp.values[index];
+          if (d) {
+            dispX = d * disp.dx;
+            dispY = d * disp.dy;
+            imageScale *= Math.max(0, 1 + d * disp.ds);
+          }
+        }
+
         // Scale Dark/Light (applied in vertex shader on GPU)
         if (hasImage) {
           imageScale *= imageBrightnessScaleMin + (imageBrightnessScaleMax - imageBrightnessScaleMin) * imageBrightness;
@@ -837,8 +1053,8 @@ class GridRenderer {
 
         // Brightness variance (applied later to color, not scale)
 
-        const pushX = this._pushOffsets[index] ? this._pushOffsets[index].x : 0;
-        const pushY = this._pushOffsets[index] ? this._pushOffsets[index].y : 0;
+        const pushX = (this._pushOffsets[index] ? this._pushOffsets[index].x : 0) + dispX;
+        const pushY = (this._pushOffsets[index] ? this._pushOffsets[index].y : 0) + dispY;
         const manualScale = this._manualScaleOffsets[index] ?? 1;
 
         if (imageScale * manualScale < 0.001) continue;
@@ -997,3 +1213,35 @@ class GridRenderer {
   }
 
 }
+
+/**
+ * CSS-style cubic-bezier easing (x1, y1, x2, y2) -> f(t), t in 0..1.
+ * Solved once into a lookup table so per-cell evaluation stays cheap.
+ */
+GridRenderer.cubicBezier = function (x1, y1, x2, y2) {
+  const bez = (a, b, t) => 3 * a * t * (1 - t) * (1 - t) + 3 * b * t * t * (1 - t) + t * t * t;
+  const N = 512;
+  const lut = new Float32Array(N + 1);
+  for (let i = 0; i <= N; i++) {
+    const x = i / N;
+    let lo = 0, hi = 1, s = x;
+    for (let k = 0; k < 30; k++) {          // bisection on x(s) = x
+      s = (lo + hi) / 2;
+      if (bez(x1, x2, s) < x) lo = s; else hi = s;
+    }
+    lut[i] = bez(y1, y2, s);
+  }
+  return (t) => {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    const f = t * N, i = Math.floor(f);
+    return lut[i] + (lut[i + 1] - lut[i]) * (f - i);
+  };
+};
+
+// Opera brand motion curves (Opera Motion System, section 6)
+GridRenderer.OPERA_EASE = {
+  standard: GridRenderer.cubicBezier(0.3, 0, 0, 1),
+  appear: GridRenderer.cubicBezier(0, 0, 0, 1),
+  disappear: GridRenderer.cubicBezier(1, 0, 1, 1)
+};

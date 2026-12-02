@@ -657,8 +657,7 @@ class ParameterPanel extends ParameterPanelBase {
       const groups = content.querySelectorAll('.parameter-group');
       let motionGroup = null;
       groups.forEach(g => {
-        const title = g.querySelector('.parameter-group__title');
-        if (title && title.textContent.trim() === 'Motion') motionGroup = g;
+        if (g.dataset.group === 'Motion') motionGroup = g;
       });
 
       if (motionGroup) {
@@ -854,7 +853,7 @@ class ParameterPanel extends ParameterPanelBase {
     randBtn.textContent = 'Randomize';
 
     // Groups excluded from randomization
-    const excludedGroups = new Set(['Motion', 'Fade to Color']);
+    const excludedGroups = new Set(['Motion', 'Fade to Color', 'Displacement']);
     // Param IDs that should never be randomized (mode selectors)
     const excludedIds = new Set(['maskMode', 'textureMode', 'forceDriver']);
 
@@ -1008,6 +1007,7 @@ class ParameterPanel extends ParameterPanelBase {
       ['mp4', 'MP4', true],
       ['gif', 'GIF', true],
       ['mp4-record', 'MP4 Recording', false],
+      ['html', 'HTML (interactive)', false],
     ]) {
       const opt = document.createElement('option');
       opt.value = value;
@@ -1108,6 +1108,7 @@ class ParameterPanel extends ParameterPanelBase {
         case 'mp4': this._startVideoExport('mp4'); break;
         case 'gif': this._startVideoExport('gif'); break;
         case 'mp4-record': this._toggleRecordExport(exportBtn); break;
+        case 'html': this._exportHTML(); break;
       }
     });
 
@@ -1127,6 +1128,19 @@ class ParameterPanel extends ParameterPanelBase {
     let settingsPopup = null;
     let settingsOpen = false;
     let settingsCloseHandler = null;
+
+    // HTML export: include mask / displacement in the file
+    const makeExportToggle = (id) => {
+      const t = document.createElement('input');
+      t.type = 'checkbox';
+      t.className = 'parameter__toggle';
+      t.id = id;
+      t.checked = true;
+      return t;
+    };
+    const htmlMaskToggle = makeExportToggle('exportHtmlMask');
+    const htmlDispToggle = makeExportToggle('exportHtmlDisplacement');
+    this._htmlExportToggles = { mask: htmlMaskToggle, displacement: htmlDispToggle };
 
     const closeSettingsPopup = () => {
       // Move the selects back to the hidden host so id lookups still resolve.
@@ -1171,7 +1185,22 @@ class ParameterPanel extends ParameterPanelBase {
       const fpsRow = makeRow('Framerate', fpsSelect);
       if (resRow) settingsPopup.appendChild(resRow);
       if (fpsRow) settingsPopup.appendChild(fpsRow);
-      if (!resRow && !fpsRow) {
+      // HTML: choose which effects go into the file
+      let htmlRows = 0;
+      if (formatSelect.value === 'html') {
+        for (const [labelText, toggle] of [['Mask', htmlMaskToggle], ['Displacement', htmlDispToggle]]) {
+          const row = document.createElement('label');
+          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:calc(14px * var(--s));cursor:pointer;';
+          const lbl = document.createElement('span');
+          lbl.textContent = labelText;
+          lbl.style.cssText = 'font-size:calc(11px * var(--s));color:var(--text-muted, #aaa);';
+          row.appendChild(lbl);
+          row.appendChild(toggle);
+          settingsPopup.appendChild(row);
+          htmlRows++;
+        }
+      }
+      if (!resRow && !fpsRow && !htmlRows) {
         const empty = document.createElement('div');
         empty.textContent = 'No settings for this format.';
         empty.style.cssText = 'font-size:calc(11px * var(--s));color:var(--text-muted, #aaa);';
@@ -1221,7 +1250,7 @@ class ParameterPanel extends ParameterPanelBase {
     settingsBtn.addEventListener('click', openSettingsPopup);
 
     const updateSettingsBtnVisibility = () => {
-      const anyVisible = resSelect.style.display !== 'none' || fpsSelect.style.display !== 'none';
+      const anyVisible = resSelect.style.display !== 'none' || fpsSelect.style.display !== 'none' || formatSelect.value === 'html';
       settingsWrap.style.display = anyVisible ? '' : 'none';
       if (!anyVisible && settingsOpen) closeSettingsPopup();
     };
@@ -1366,6 +1395,58 @@ class ParameterPanel extends ParameterPanelBase {
   _cancelVideoExport() {
     if (this._videoExporter) {
       this._videoExporter.cancel();
+    }
+  }
+
+  // ─── Interactive HTML export ─────────────────────────────────
+
+  async _exportHTML() {
+    if (typeof app === 'undefined' || !app.renderer || !app.renderer._webglAvailable) {
+      alert('Cannot export HTML: renderer not initialized.');
+      return;
+    }
+    if (this._videoExporter) return; // an export is already running
+
+    const progressEl = document.getElementById('videoExportProgress');
+    const fillEl = document.getElementById('videoExportFill');
+    const labelEl = document.getElementById('videoExportLabel');
+    progressEl.style.display = '';
+
+    const exporter = new HTMLExporter({
+      renderer: app.renderer,
+      imageSampler: imageSampler,
+      animationController: window.animationController || null,
+    });
+    this._videoExporter = exporter;
+    exporter.onProgress = (done, total, label) => {
+      fillEl.style.width = (done / total * 100).toFixed(1) + '%';
+      labelEl.textContent = Math.floor(done / total * 100) + '%';
+    };
+
+    try {
+      const toggles = this._htmlExportToggles || {};
+      const html = await exporter.export({
+        includeMask: toggles.mask ? toggles.mask.checked : true,
+        includeDisplacement: toggles.displacement ? toggles.displacement.checked : true,
+      });
+      const blob = new Blob([html], { type: 'text/html' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = this._getExportPrefix() + '-' + this._exportTimestamp() + '.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      if (!err || err.message !== 'cancelled') {
+        console.error('HTML export failed:', err);
+        alert('HTML export failed: ' + (err && err.message));
+      }
+    } finally {
+      progressEl.style.display = 'none';
+      fillEl.style.width = '0%';
+      this._videoExporter = null;
     }
   }
 

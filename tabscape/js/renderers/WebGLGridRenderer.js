@@ -233,6 +233,7 @@ class WebGLGridRenderer extends GridRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, R, R, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+    this._cornerSDFData = { w: R, h: R, data };
     return tex;
   }
 
@@ -397,6 +398,7 @@ class WebGLGridRenderer extends GridRenderer {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      this._recordTexData(unit, w, 1, data);
     };
     // Custom gradient
     const cStops = paletteProcessor._sortedStopsRGB;
@@ -439,6 +441,7 @@ class WebGLGridRenderer extends GridRenderer {
     gl.activeTexture(gl.TEXTURE0 + 4);
     gl.bindTexture(gl.TEXTURE_2D, this._curveLUTTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 1, 0, gl.RGBA, gl.FLOAT, data);
+    this._recordTexData(4, 256, 1, data);
     this._curveLUTDirty = false;
   }
 
@@ -537,7 +540,8 @@ class WebGLGridRenderer extends GridRenderer {
     // World grid = core grid (composition) + extra cells around it when
     // zoomed out with Global Scale. Integer dims always come from the live
     // preview so indices match the motion arrays (_pushOffsets etc.).
-    const dims = this._getWorldDims(state);
+    // HTML export bake runs on the core grid only (Global Scale ignored).
+    const dims = this._bakeCapture ? this._getWorldDims(state, true) : this._getWorldDims(state);
     const geo = this._getWorldGeometry(dims, state, canvasWidth, canvasHeight, layoutW);
     const cols = dims.cols, rows = dims.rows;           // core grid
     const wCols = dims.wCols, wRows = dims.wRows;       // world grid
@@ -580,7 +584,7 @@ class WebGLGridRenderer extends GridRenderer {
       const texPosX = 50 - (state.texturePositionX ?? 0);
       const texPosY = 50 - (state.texturePositionY ?? 0);
       const texScale = state.textureScale ?? 100;
-      imageSampler.setTransform(texPosX, texPosY, texScale, texScale, 0);
+      imageSampler.setTransform(texPosX, texPosY, texScale, texScale, state.textureRotation ?? 0);
       imageSampler.setGridViewport(samplerOffsetX, samplerOffsetY, totalWidth, totalHeight, layoutW, layoutH);
       if (overrideSourceTexture) {
         // Export path: upload current pixel buffer to the export texture
@@ -675,11 +679,15 @@ class WebGLGridRenderer extends GridRenderer {
       const dtC = paletteProcessor._duotoneCoolStopsRGB;
       if (dtW && dtW.length > 0) {
         gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this._duotoneWarmTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this._buildGradientData(dtW, 256));
+        const dtWData = this._buildGradientData(dtW, 256);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, dtWData);
+        this._recordTexData(5, 256, 1, dtWData);
       }
       if (dtC && dtC.length > 0) {
         gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, this._duotoneCoolTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this._buildGradientData(dtC, 256));
+        const dtCData = this._buildGradientData(dtC, 256);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, dtCData);
+        this._recordTexData(6, 256, 1, dtCData);
       }
     }
 
@@ -744,11 +752,24 @@ class WebGLGridRenderer extends GridRenderer {
         const maskPosX = syncMask ? (state.texturePositionX ?? 0) : (state.maskPositionX ?? 0);
         const maskPosY = syncMask ? (state.texturePositionY ?? 0) : (state.maskPositionY ?? 0);
         const maskScale = syncMask ? (state.textureScale ?? 100) : (state.maskScale ?? 100);
-        maskSampler.setTransform(50 - maskPosX, 50 - maskPosY, maskScale, maskScale, 0);
+        const maskRotation = syncMask ? (state.textureRotation ?? 0) : (state.maskRotation ?? 0);
+        maskSampler.setTransform(50 - maskPosX, 50 - maskPosY, maskScale, maskScale, maskRotation);
+        // Viewport extrapolated to the world grid (Global Scale) so core cells
+        // keep the same mapping; outside the layer the mask repeats.
         const mTW = Math.max(1, totalWidth - cubeWidth), mTH = Math.max(1, totalHeight - cubeHeight);
-        maskSampler.setWrapCopies(tiled);
+        maskSampler.setWrapCopies(tiled && !this._bakeCapture);
         maskSampler.setGridViewport(samplerOffsetX + cubeWidth / 2 - preU * mTW, samplerOffsetY + cubeHeight / 2 - preV * mTH, mTW * extU, mTH * extV, layoutW, layoutH);
-        maskValues = this._maskProcessor.computeCustomMask(wCols, wRows, this._posX, this._posY, cubeWidth, cubeHeight, layoutW, layoutH, maskSampler, state.maskChannel || 'luminance', state.maskInvert || false, (state.maskSoftness ?? 0) / 100);
+        maskValues = this._maskProcessor.computeCustomMask(wCols, wRows, this._posX, this._posY, cubeWidth, cubeHeight, layoutW, layoutH, maskSampler, state.maskChannel || 'luminance', state.maskInvert || false, (state.maskSoftness ?? 0) / 100, state, this._getMaskEvolutionPhase(state));
+        // HTML export: keep the unwarped mask + the sampler viewport; the
+        // runtime re-applies the same noise warp live. (Bake always runs at
+        // Global Scale 100, so world grid == core grid here.)
+        if (this._bakeCapture) {
+          const warped = Float32Array.from(maskValues.subarray(0, cols * rows));
+          const base = this._maskProcessor.computeCustomMask(cols, rows, this._posX, this._posY, cubeWidth, cubeHeight, layoutW, layoutH, maskSampler, state.maskChannel || 'luminance', state.maskInvert || false, (state.maskSoftness ?? 0) / 100, null, 0);
+          this._bakeCapture.maskBase = Float32Array.from(base.subarray(0, cols * rows));
+          this._bakeCapture.maskViewport = { ou: maskSampler._viewportOffsetU, su: maskSampler._viewportScaleU, ov: maskSampler._viewportOffsetV, sv: maskSampler._viewportScaleV, w: layoutW, h: layoutH };
+          maskValues = warped;
+        }
         if (!this._maskValLogDone) {
           const vals = maskValues;
           let min = 1, max = 0, sum = 0;
@@ -764,6 +785,13 @@ class WebGLGridRenderer extends GridRenderer {
       }
     }
 
+    // Displacement map (offsets + scales tabs by map value)
+    // World grid (Global Scale): viewport extrapolated like the mask so the
+    // map keeps its place on the composition and repeats around it.
+    const disp = this._computeDisplacement(state, wCols, wRows, this._posX, this._posY, cubeWidth, cubeHeight,
+      samplerOffsetX, samplerOffsetY, totalWidth, totalHeight, layoutW, layoutH,
+      { preU, preV, extU, extV, wrap: tiled && !this._bakeCapture });
+
     // UV transform params
     // Texture UV math is in the LAYOUT frame (live preview dims) — using the
     // padded canvas dims here would shift the image's effective aspect during
@@ -777,6 +805,10 @@ class WebGLGridRenderer extends GridRenderer {
     const texScaleVal = state.textureScale ?? 100;
     const posShiftU = texPosX / 100, posShiftV = texPosY / 100;
     const scaleInv = 100 / texScaleVal;
+    // Rotation is applied around the canvas centre in aspect-corrected space
+    // (same maths as ImageSampler._transformUV) so it doesn't shear.
+    const texRotRad = (state.textureRotation ?? 0) * Math.PI / 180;
+    const texRotCos = Math.cos(texRotRad), texRotSin = Math.sin(texRotRad);
     const imgAspect = (this._texWidth && this._texHeight) ? this._texWidth / this._texHeight : 1;
     const canvasAspect = layoutW / (layoutH || 1);
     const mappingMode = imageSampler ? (imageSampler.mappingMode || 'fit') : 'fit';
@@ -799,22 +831,34 @@ class WebGLGridRenderer extends GridRenderer {
     // image coords and let the shader repeat the layer with overlapping,
     // cross-faded copies. Repeat unit = union of canvas and image extents
     // (in image coords), so nothing inside the original view gets doubled.
-    const texTiled = tiled && texReady && mappingMode !== 'tile';
-    const toImgU = (raw) => {
-      let uu = (raw - 0.5) * scaleInv + 0.5 + posShiftU;
+    const texTiled = tiled && texReady && mappingMode !== 'tile' && !this._bakeCapture;
+    // raw canvas UV → unbounded image coords (rotation, scale, position, fit)
+    const toImg = (ru, rv) => {
+      let uu = ru, vv = rv;
+      if (texRotRad !== 0) {
+        const rx = (uu - 0.5) * canvasAspect, ry = vv - 0.5;
+        uu = (rx * texRotCos + ry * texRotSin) / canvasAspect + 0.5;
+        vv = -rx * texRotSin + ry * texRotCos + 0.5;
+      }
+      uu = (uu - 0.5) * scaleInv + 0.5 + posShiftU;
+      vv = (vv - 0.5) * scaleInv + 0.5 + posShiftV;
       if (fitMode === 2) uu = (uu - fitUOff) / fitUScale;
-      return uu;
-    };
-    const toImgV = (raw) => {
-      let vv = (raw - 0.5) * scaleInv + 0.5 + posShiftV;
       if (fitMode === 1) vv = (vv - fitVOff) / fitVScale;
-      return vv;
+      _imgOut[0] = uu; _imgOut[1] = vv;
+      return _imgOut;
     };
+    const _imgOut = [0, 0];
     let texTileU0 = 0, texTileV0 = 0, texTilePU = 1, texTilePV = 1;
     if (texTiled) {
-      const cu0 = toImgU(0), cu1 = toImgU(1), cv0 = toImgV(0), cv1 = toImgV(1);
-      texTileU0 = Math.min(0, cu0); texTilePU = Math.max(1, cu1) - texTileU0;
-      texTileV0 = Math.min(0, cv0); texTilePV = Math.max(1, cv1) - texTileV0;
+      // Bounding box of the canvas (layout) in image coords, unioned with the image
+      let u0 = 0, u1 = 1, v0 = 0, v1 = 1;
+      for (const [cu, cv] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const c = toImg(cu, cv);
+        u0 = Math.min(u0, c[0]); u1 = Math.max(u1, c[0]);
+        v0 = Math.min(v0, c[1]); v1 = Math.max(v1, c[1]);
+      }
+      texTileU0 = u0; texTilePU = u1 - u0;
+      texTileV0 = v0; texTilePV = v1 - v0;
     }
     const texOverlap = Math.max(0, Math.min(0.5, (state.globalCopyBlend ?? 20) / 100));
 
@@ -825,12 +869,57 @@ class WebGLGridRenderer extends GridRenderer {
     const halfCW = cubeWidth / 2, halfCH = cubeHeight / 2;
     // Scale push offsets when rendering at a different resolution (e.g. video export)
     const pushScale = layoutW / this.p.width;
+    const bake = this._bakeCapture || null;
+    if (bake) {
+      bake.cols = cols; bake.rows = rows;
+      bake.uv = new Float32Array(gridSize * 2);
+      bake.valid = new Uint8Array(gridSize);
+      bake.mask = maskValues ? Float32Array.from(maskValues.subarray ? maskValues.subarray(0, gridSize) : maskValues.slice(0, gridSize)) : null;
+      bake.texReady = texReady;
+      bake.cubeWidth = cubeWidth; bake.cubeHeight = cubeHeight;
+      bake.offsetX = offsetX; bake.offsetY = offsetY;
+      bake.layoutW = layoutW; bake.layoutH = layoutH;
+    }
 
     for (let row = 0; row < wRows; row++) {
       const gridV = rows > 1 ? (row - padT) / (rows - 1) : 0.5;
       for (let col = 0; col < wCols; col++) {
         const index = row * wCols + col;
         const gridU = cols > 1 ? (col - padL) / (cols - 1) : 0.5;
+
+        // HTML export bake: record every cell's texture UV (or -1 when the
+        // cell falls outside the texture) independent of motion/scale culling.
+        if (bake) {
+          let bu = -1, bv = -1, bValid = true;
+          if (texReady) {
+            let uv_u = vpOU + gridU * vpSU, uv_v = vpOV + gridV * vpSV;
+            if (texRotRad !== 0) {
+              const rx = (uv_u - 0.5) * canvasAspect, ry = uv_v - 0.5;
+              uv_u = (rx * texRotCos + ry * texRotSin) / canvasAspect + 0.5;
+              uv_v = -rx * texRotSin + ry * texRotCos + 0.5;
+            }
+            uv_u = (uv_u - 0.5) * scaleInv + 0.5 + posShiftU;
+            uv_v = (uv_v - 0.5) * scaleInv + 0.5 + posShiftV;
+            if (mappingMode !== 'tile' && (uv_u < 0 || uv_u > 1 || uv_v < 0 || uv_v > 1)) bValid = false;
+            if (bValid && mappingMode === 'fit') {
+              if (fitMode === 1) {
+                if (uv_v < fitVOff || uv_v > 1 - fitVOff) bValid = false;
+                else uv_v = (uv_v - fitVOff) / fitVScale;
+              } else if (fitMode === 2) {
+                if (uv_u < fitUOff || uv_u > 1 - fitUOff) bValid = false;
+                else uv_u = (uv_u - fitUOff) / fitUScale;
+              }
+            } else if (mappingMode === 'tile') {
+              uv_u = ((uv_u % 1) + 1) % 1;
+              uv_v = ((uv_v % 1) + 1) % 1;
+            }
+            if (bValid) { bu = uv_u; bv = uv_v; }
+          }
+          bake.uv[index * 2] = bu;
+          bake.uv[index * 2 + 1] = bv;
+          bake.valid[index] = bValid ? 1 : 0;
+          continue;
+        }
 
         // Scale — influence uses raw push magnitude, position uses scaled
         const po = this._pushOffsets[index];
@@ -841,19 +930,34 @@ class WebGLGridRenderer extends GridRenderer {
         const influence = Math.min(1, pushMag / 50);
         let imageScale = motionScaleMin + (motionScaleMax - motionScaleMin) * influence;
         if (maskValues) imageScale *= maskValues[index];
+        let dispX = 0, dispY = 0;
+        if (disp) {
+          const d = disp.values[index];
+          if (d) {
+            dispX = d * disp.dx;
+            dispY = d * disp.dy;
+            imageScale *= Math.max(0, 1 + d * disp.ds);
+          }
+        }
         // Note: Scale Dark/Light applied in vertex shader
         if (imageScale * manualScale < 0.001) continue;
 
         // Compute texture UV
         let texU = -1, texV = -1;
         if (texTiled) {
-          texU = toImgU(vpOU + gridU * vpSU);
-          texV = toImgV(vpOV + gridV * vpSV);
+          const c = toImg(vpOU + gridU * vpSU, vpOV + gridV * vpSV);
+          texU = c[0];
+          texV = c[1];
         } else if (texReady) {
           let uv_u = vpOU + gridU * vpSU;
           let uv_v = vpOV + gridV * vpSV;
           {
-          // Scale around canvas center first, then apply position offset
+          // Rotate around canvas centre, then scale, then apply position offset
+          if (texRotRad !== 0) {
+            const rx = (uv_u - 0.5) * canvasAspect, ry = uv_v - 0.5;
+            uv_u = (rx * texRotCos + ry * texRotSin) / canvasAspect + 0.5;
+            uv_v = -rx * texRotSin + ry * texRotCos + 0.5;
+          }
           uv_u = (uv_u - 0.5) * scaleInv + 0.5 + posShiftU;
           uv_v = (uv_v - 0.5) * scaleInv + 0.5 + posShiftV;
 
@@ -880,8 +984,8 @@ class WebGLGridRenderer extends GridRenderer {
         }
 
         // Pack
-        const cx = this._posX[index] + halfCW + pushX;
-        const cy = this._posY[index] + halfCH + pushY;
+        const cx = this._posX[index] + halfCW + pushX + dispX;
+        const cy = this._posY[index] + halfCH + pushY + dispY;
         const off = count * INST_FLOATS;
         data[off]   = cx;
         data[off+1] = cy;
@@ -894,6 +998,8 @@ class WebGLGridRenderer extends GridRenderer {
         count++;
       }
     }
+    if (bake) return;
+
     // Cache geometry for SVG export — exportSVG samples the just-rendered
     // framebuffer at each cube center, so it needs the same instance data.
     this._lastInstanceCount = count;
@@ -1250,6 +1356,139 @@ class WebGLGridRenderer extends GridRenderer {
     this.resize(prevW, prevH);
 
     return finalPixels;
+  }
+
+  // ── HTML export support ──────────────────────────────────
+
+  _recordTexData(unit, w, h, data) {
+    if (!this._texDataByUnit) this._texDataByUnit = {};
+    this._texDataByUnit[unit] = { w, h, data: data.slice ? data.slice() : data, float: data instanceof Float32Array };
+  }
+
+  /**
+   * Bake one frame of per-cell data for the HTML export: the raw source
+   * texel each cell samples (RGBA, cols x rows) and its mask value. Uses the
+   * exact UV math of the live instance build and samples the GPU texture
+   * with the same NEAREST filter, so colours match the live shader 1:1.
+   * Assumes the image sampler already holds the frame to bake.
+   */
+  bakeHTMLFrame() {
+    if (!this._webglAvailable) return null;
+    const gl = this._gl;
+    const p = this.p;
+    const cw = p.width, ch = p.height;
+    this._ensureExportTexture(gl);
+    const stubCanvas = (this._exportStubCanvas ||= document.createElement('canvas'));
+    const stubTarget = { canvas: stubCanvas, elt: stubCanvas, drawingContext: stubCanvas.getContext('2d'), pixelDensity: () => 1 };
+    const bake = {};
+    this._bakeCapture = bake;
+    try {
+      this._renderCore(stubTarget, cw, ch, this._exportTexture);
+    } finally {
+      this._bakeCapture = null;
+    }
+    if (!bake.cols) return null;
+    const cols = bake.cols, rows = bake.rows, n = cols * rows;
+    const rgba = new Uint8Array(n * 4);
+    if (bake.texReady) this._sampleCellsGPU(bake, rgba);
+    bake.rgba = rgba;
+    return bake;
+  }
+
+  _sampleCellsGPU(bake, out) {
+    const gl = this._gl;
+    const cols = bake.cols, rows = bake.rows, n = cols * rows;
+    if (!this._bakeProgram) {
+      const vs = `#version 300 es
+in vec2 a_uv; in vec2 a_cell;
+uniform vec2 u_grid;
+out vec2 v_uv;
+void main(){ v_uv=a_uv; gl_PointSize=1.0; gl_Position=vec4((a_cell+0.5)/u_grid*2.0-1.0,0.0,1.0); }`;
+      const fs = `#version 300 es
+precision highp float;
+in vec2 v_uv; uniform sampler2D u_src; out vec4 o;
+void main(){ o = v_uv.x < 0.0 ? vec4(0.0) : texture(u_src, v_uv); }`;
+      this._bakeProgram = this._createProgram(gl, vs, fs);
+      this._bakeVAO = gl.createVertexArray();
+      this._bakeVBO = gl.createBuffer();
+      this._bakeFBO = gl.createFramebuffer();
+      this._bakeTex = gl.createTexture();
+    }
+    const prog = this._bakeProgram;
+    const verts = new Float32Array(n * 4);
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const i = r * cols + c, o = i * 4;
+      verts[o] = bake.valid[i] ? bake.uv[i * 2] : -1;
+      verts[o + 1] = bake.uv[i * 2 + 1];
+      verts[o + 2] = c; verts[o + 3] = r;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this._bakeTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this._bakeFBO);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this._bakeTex, 0);
+    gl.viewport(0, 0, cols, rows);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(prog);
+    gl.bindVertexArray(this._bakeVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._bakeVBO);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STREAM_DRAW);
+    const aUV = gl.getAttribLocation(prog, 'a_uv'), aCell = gl.getAttribLocation(prog, 'a_cell');
+    gl.enableVertexAttribArray(aUV); gl.vertexAttribPointer(aUV, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(aCell); gl.vertexAttribPointer(aCell, 2, gl.FLOAT, false, 16, 8);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this._exportTexture);
+    gl.uniform1i(gl.getUniformLocation(prog, 'u_src'), 0);
+    gl.uniform2f(gl.getUniformLocation(prog, 'u_grid'), cols, rows);
+    gl.drawArrays(gl.POINTS, 0, n);
+    gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, out);
+    gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.enable(gl.BLEND);
+    gl.viewport(0, 0, this._glCanvas.width, this._glCanvas.height);
+    gl.useProgram(this._program);
+  }
+
+  /** Snapshot every active uniform of the tab program (after a normal render). */
+  snapshotUniforms() {
+    if (!this._webglAvailable) return {};
+    const gl = this._gl, prog = this._program;
+    gl.useProgram(prog);
+    const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+    const out = {};
+    for (let i = 0; i < n; i++) {
+      const info = gl.getActiveUniform(prog, i);
+      if (!info) continue;
+      const loc = gl.getUniformLocation(prog, info.name);
+      const v = gl.getUniform(prog, loc);
+      let kind;
+      switch (info.type) {
+        case gl.FLOAT: kind = 'f'; break;
+        case gl.FLOAT_VEC2: kind = 'f2'; break;
+        case gl.FLOAT_VEC3: kind = 'f3'; break;
+        case gl.FLOAT_VEC4: kind = 'f4'; break;
+        case gl.INT: case gl.BOOL: case gl.SAMPLER_2D: kind = 'i'; break;
+        default: continue;
+      }
+      out[info.name] = { k: kind, v: (v && v.length !== undefined) ? Array.from(v) : (typeof v === 'boolean' ? (v ? 1 : 0) : v) };
+    }
+    return out;
+  }
+
+  /** Lookup textures the colour pipeline reads (units 1-6) plus the squircle SDF. */
+  getHTMLExportTextures() {
+    const out = {};
+    const rec = this._texDataByUnit || {};
+    for (const unit of [1, 2, 3, 4, 5, 6]) if (rec[unit]) out[unit] = rec[unit];
+    if (this._cornerSDFData) {
+      const { w, h, data } = this._cornerSDFData;
+      const rgba = new Uint8Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) { rgba[i * 4] = data[i]; rgba[i * 4 + 3] = 255; }
+      out[8] = { w, h, data: rgba, float: false, linear: true };
+    }
+    return out;
   }
 
   renderToTarget(target, width, height) {
