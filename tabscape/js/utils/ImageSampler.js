@@ -388,6 +388,44 @@ class ImageSampler {
     }
   }
 
+  /**
+   * Global Scale copies: when enabled, sampling outside the layer wraps
+   * around instead of returning empty, so the image repeats around the
+   * composition. The repeat unit is the union of the canvas and the image,
+   * so the original view is never changed (only what lies outside it).
+   */
+  setWrapCopies(enabled) {
+    enabled = !!enabled;
+    if (this._wrapCopies !== enabled) {
+      this._wrapCopies = enabled;
+      this._cacheValid = false;
+    }
+  }
+
+  /**
+   * Linear map from canvas-relative raw UV (0..1 = layout) to normalized
+   * image coordinates (0..1 = image) for the current transform and mapping
+   * mode (rotation ignored). Returns { au, bu, av, bv }: X = au * raw + bu.
+   */
+  _rawToImageAxes() {
+    const sx = this._scaleX / 100, sy = this._scaleY / 100;
+    // u = (raw - 0.5) / sx + 0.5 - (posX - 50) / 100
+    let au = 1 / sx, bu = 0.5 - 0.5 / sx - (this._positionX - 50) / 100;
+    let av = 1 / sy, bv = 0.5 - 0.5 / sy - (this._positionY - 50) / 100;
+    if (this.mappingMode === 'fit' && this._bufferWidth && this._bufferHeight) {
+      const imgAspect = this._bufferWidth / this._bufferHeight;
+      const cAspect = this._canvasAspect || 1;
+      if (imgAspect > cAspect) {
+        const vScale = cAspect / imgAspect, offV = (1 - vScale) / 2;
+        av /= vScale; bv = (bv - offV) / vScale;
+      } else {
+        const uScale = imgAspect / cAspect, offU = (1 - uScale) / 2;
+        au /= uScale; bu = (bu - offU) / uScale;
+      }
+    }
+    return { au, bu, av, bv };
+  }
+
   setTransform(posX, posY, scaleX, scaleY, rotation) {
     if (this._positionX !== posX || this._positionY !== posY ||
         this._scaleX !== scaleX || this._scaleY !== scaleY ||
@@ -615,6 +653,15 @@ class ImageSampler {
     const w = this._bufferWidth;
     const h = this._bufferHeight;
 
+    // Global Scale copies: repeat unit = union of canvas and image extents
+    let wrapAxes = null, tu0 = 0, tup = 1, tv0 = 0, tvp = 1;
+    if (this._wrapCopies && this.mappingMode !== 'tile') {
+      wrapAxes = this._rawToImageAxes();
+      const { au, bu, av, bv } = wrapAxes;
+      tu0 = Math.min(0, bu); tup = Math.max(1, au + bu) - tu0;
+      tv0 = Math.min(0, bv); tvp = Math.max(1, av + bv) - tv0;
+    }
+
     for (let row = 0; row < rows; row++) {
       const gridV = rows > 1 ? row / (rows - 1) : 0.5;
 
@@ -634,12 +681,25 @@ class ImageSampler {
         let x, y;
         let valid = true;
 
+        if (wrapAxes) {
+          let X = wrapAxes.au * rawU + wrapAxes.bu;
+          let Y = wrapAxes.av * rawV + wrapAxes.bv;
+          X = tu0 + (((X - tu0) % tup) + tup) % tup;
+          Y = tv0 + (((Y - tv0) % tvp) + tvp) % tvp;
+          if (X < 0 || X > 1 || Y < 0 || Y > 1) valid = false;
+          x = X * (w - 1);
+          y = Y * (h - 1);
+        }
+
         // Check bounds after transform (except tile mode which wraps)
-        if (this.mappingMode !== 'tile' && (u < 0 || u > 1 || v < 0 || v > 1)) {
+        if (!wrapAxes && this.mappingMode !== 'tile' && (u < 0 || u > 1 || v < 0 || v > 1)) {
           valid = false;
         }
 
-        switch (this.mappingMode) {
+        switch (wrapAxes ? 'wrapped' : this.mappingMode) {
+          case 'wrapped':
+            break;
+
           case 'stretch':
             x = u * (w - 1);
             y = v * (h - 1);

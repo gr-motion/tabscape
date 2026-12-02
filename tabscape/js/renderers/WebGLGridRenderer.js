@@ -71,6 +71,7 @@ class WebGLGridRenderer extends GridRenderer {
     // Cache ALL uniform locations
     const uNames = [
       'u_resolution','u_cornerRadius','u_cellAspect','u_cellSize','u_cornerSDF',
+      'u_zoom','u_texTiled','u_texTile','u_texOverlap',
       'u_srcTexture','u_loopStartTexture','u_loopFade','u_prevTexture','u_frameBlend','u_hasTexture','u_textureVisible','u_bgLuminance',
       'u_imageHueOffset',
       'u_scaleHueShiftEnabled','u_scaleHueRange',
@@ -524,7 +525,6 @@ class WebGLGridRenderer extends GridRenderer {
       this.resize(canvasWidth, canvasHeight);
 
     const state = stateManager.getRef();
-    const cols = state.gridDensity || 60;
     // Layout dims drive cube size / push scale. During export we render at a
     // padded canvas (to capture motion overshoot) but want geometry keyed to
     // the live preview size — see _layoutOverride.
@@ -534,17 +534,19 @@ class WebGLGridRenderer extends GridRenderer {
     const layoutH = (this._layoutOverride && this._layoutOverride.h)
                  || (this._layoutCore && this._layoutCore.h)
                  || canvasHeight;
-    const cubeHeight = layoutW / (cols * 4.4);
-    const cubeWidth = cubeHeight * 4;
-    const spacingX = cubeHeight * 0.1, spacingY = cubeHeight * 0.1;
-    // Rows fill the layout (composition), not the canvas, so the motion
-    // padding stays empty until cubes are pushed into it.
-    let rows = Math.ceil(layoutH / (cubeHeight + spacingY)) + 1;
-    // Cap rows to match the push offsets array (sized for live preview grid)
-    if (this._pushOffsets && this._pushOffsets.length > 0) {
-      const maxRows = Math.floor(this._pushOffsets.length / cols);
-      if (rows > maxRows) rows = maxRows;
-    }
+    // World grid = core grid (composition) + extra cells around it when
+    // zoomed out with Global Scale. Integer dims always come from the live
+    // preview so indices match the motion arrays (_pushOffsets etc.).
+    const dims = this._getWorldDims(state);
+    const geo = this._getWorldGeometry(dims, state, canvasWidth, canvasHeight, layoutW);
+    const cols = dims.cols, rows = dims.rows;           // core grid
+    const wCols = dims.wCols, wRows = dims.wRows;       // world grid
+    const padL = dims.padL, padT = dims.padT;
+    const globalScale = dims.s;
+    const tiled = dims.tiled;
+    const cubeHeight = geo.cubeHeight;
+    const cubeWidth = geo.cubeWidth;
+    const spacingX = geo.spacingX, spacingY = geo.spacingY;
     const bgHex = state.backgroundColor || '#FFFEF7';
     const bgR = parseInt(bgHex.slice(1,3),16)/255, bgG = parseInt(bgHex.slice(3,5),16)/255, bgB = parseInt(bgHex.slice(5,7),16)/255;
     const bgLuminance = bgR * 0.299 + bgG * 0.587 + bgB * 0.114;
@@ -556,12 +558,12 @@ class WebGLGridRenderer extends GridRenderer {
     const motionScaleMax = Math.max(motionScaleMin, this._smooth('scaleMax', state.scaleMax ?? 150) / 100);
     const colorRemapMode = state.colorRemapMode || 'none';
 
-    // Grid layout
-    const totalWidth = cols * cubeWidth + (cols - 1) * spacingX;
-    const totalHeight = rows * cubeHeight + (rows - 1) * spacingY;
-    const gridOffsetX = state.gridOffsetX ?? 50, gridOffsetY = state.gridOffsetY ?? 50;
-    const offsetX = (canvasWidth - totalWidth) * (gridOffsetX / 100);
-    const offsetY = (canvasHeight - totalHeight) * (gridOffsetY / 100);
+    // Grid layout (core grid; world grid extends it by padL/padT cells)
+    const totalWidth = geo.totalWidth;
+    const totalHeight = geo.totalHeight;
+    const gridOffsetX = geo.gridOffsetX, gridOffsetY = geo.gridOffsetY;
+    const offsetX = geo.coreOffsetX;
+    const offsetY = geo.coreOffsetY;
     this._gridOffset.x = offsetX; this._gridOffset.y = offsetY;
 
     // Sampler viewport math should treat the layout canvas (live preview
@@ -688,32 +690,40 @@ class WebGLGridRenderer extends GridRenderer {
       this._computeDominantHue();
     }
 
-    // Cache grid positions
-    const gridSize = cols * rows;
+    // Cache grid positions (world grid; padT is even so row parity matches)
+    const gridSize = wCols * wRows;
     const cellStepX = cubeWidth + spacingX, cellStepY = cubeHeight + spacingY;
     const rowOffsetVal = cellStepX * 0.5;
-    const gridKey = `${cols}|${rows}|${canvasWidth}|${canvasHeight}|${gridOffsetX}|${gridOffsetY}`;
+    const worldOffsetX = geo.offsetX, worldOffsetY = geo.offsetY;
+    const gridKey = `${wCols}|${wRows}|${padL}|${padT}|${canvasWidth}|${canvasHeight}|${layoutW}|${gridOffsetX}|${gridOffsetY}`;
     if (this._lastGridKey !== gridKey || !this._posX || this._posX.length !== gridSize) {
       this._posX = new Float32Array(gridSize);
       this._posY = new Float32Array(gridSize);
       this._lastGridKey = gridKey;
-      for (let row = 0; row < rows; row++) {
-        const bx = offsetX + (row % 2 === 1 ? rowOffsetVal : 0);
-        const yp = offsetY + row * cellStepY;
-        for (let col = 0; col < cols; col++) {
-          const i = row * cols + col;
+      for (let row = 0; row < wRows; row++) {
+        const bx = worldOffsetX + (row % 2 === 1 ? rowOffsetVal : 0);
+        const yp = worldOffsetY + row * cellStepY;
+        for (let col = 0; col < wCols; col++) {
+          const i = row * wCols + col;
           this._posX[i] = bx + col * cellStepX;
           this._posY[i] = yp;
         }
       }
     }
 
+    // Grid-index → UV viewport extrapolated to the world grid so core cells
+    // keep exactly the same mapping (u = coreCol / (cols - 1)).
+    const extU = cols > 1 ? (wCols - 1) / (cols - 1) : 1;
+    const extV = rows > 1 ? (wRows - 1) / (rows - 1) : 1;
+    const preU = cols > 1 ? padL / (cols - 1) : 0;
+    const preV = rows > 1 ? padT / (rows - 1) : 0;
+
     // Mask
     const maskMode = state.maskMode || 'tabloop';
     let maskValues = null;
     if (maskMode === 'tabloop' && this._maskProcessor) {
       const maskEvolutionPhase = this._getMaskEvolutionPhase(state);
-      maskValues = this._maskProcessor.computeRingMask(cols, rows, this._posX, this._posY, cubeWidth, cubeHeight, canvasWidth, canvasHeight, state, layoutW, layoutH, maskEvolutionPhase);
+      maskValues = this._maskProcessor.computeRingMask(wCols, wRows, this._posX, this._posY, cubeWidth, cubeHeight, canvasWidth, canvasHeight, state, layoutW, layoutH, maskEvolutionPhase, tiled);
     } else if (maskMode === 'custom' || maskMode === 'library') {
       const hasMaskProc = !!this._maskProcessor;
       const hasMaskSampler = typeof maskSampler !== 'undefined' && !!maskSampler;
@@ -735,17 +745,19 @@ class WebGLGridRenderer extends GridRenderer {
         const maskPosY = syncMask ? (state.texturePositionY ?? 0) : (state.maskPositionY ?? 0);
         const maskScale = syncMask ? (state.textureScale ?? 100) : (state.maskScale ?? 100);
         maskSampler.setTransform(50 - maskPosX, 50 - maskPosY, maskScale, maskScale, 0);
-        maskSampler.setGridViewport(samplerOffsetX + cubeWidth / 2, samplerOffsetY + cubeHeight / 2, Math.max(1, totalWidth - cubeWidth), Math.max(1, totalHeight - cubeHeight), layoutW, layoutH);
-        maskValues = this._maskProcessor.computeCustomMask(cols, rows, this._posX, this._posY, cubeWidth, cubeHeight, layoutW, layoutH, maskSampler, state.maskChannel || 'luminance', state.maskInvert || false, (state.maskSoftness ?? 0) / 100);
+        const mTW = Math.max(1, totalWidth - cubeWidth), mTH = Math.max(1, totalHeight - cubeHeight);
+        maskSampler.setWrapCopies(tiled);
+        maskSampler.setGridViewport(samplerOffsetX + cubeWidth / 2 - preU * mTW, samplerOffsetY + cubeHeight / 2 - preV * mTH, mTW * extU, mTH * extV, layoutW, layoutH);
+        maskValues = this._maskProcessor.computeCustomMask(wCols, wRows, this._posX, this._posY, cubeWidth, cubeHeight, layoutW, layoutH, maskSampler, state.maskChannel || 'luminance', state.maskInvert || false, (state.maskSoftness ?? 0) / 100);
         if (!this._maskValLogDone) {
           const vals = maskValues;
           let min = 1, max = 0, sum = 0;
-          for (let i = 0; i < Math.min(vals.length, cols * rows); i++) {
+          for (let i = 0; i < Math.min(vals.length, gridSize); i++) {
             if (vals[i] < min) min = vals[i];
             if (vals[i] > max) max = vals[i];
             sum += vals[i];
           }
-          console.log('[Mask Values]', { min: min.toFixed(3), max: max.toFixed(3), avg: (sum / (cols * rows)).toFixed(3), count: cols * rows });
+          console.log('[Mask Values]', { min: min.toFixed(3), max: max.toFixed(3), avg: (sum / gridSize).toFixed(3), count: gridSize });
           this._maskValLogDone = true;
           setTimeout(() => { this._maskValLogDone = false; }, 2000);
         }
@@ -783,6 +795,29 @@ class WebGLGridRenderer extends GridRenderer {
       }
     }
 
+    // Global Scale texture copies: instead of clipping UVs, pass unbounded
+    // image coords and let the shader repeat the layer with overlapping,
+    // cross-faded copies. Repeat unit = union of canvas and image extents
+    // (in image coords), so nothing inside the original view gets doubled.
+    const texTiled = tiled && texReady && mappingMode !== 'tile';
+    const toImgU = (raw) => {
+      let uu = (raw - 0.5) * scaleInv + 0.5 + posShiftU;
+      if (fitMode === 2) uu = (uu - fitUOff) / fitUScale;
+      return uu;
+    };
+    const toImgV = (raw) => {
+      let vv = (raw - 0.5) * scaleInv + 0.5 + posShiftV;
+      if (fitMode === 1) vv = (vv - fitVOff) / fitVScale;
+      return vv;
+    };
+    let texTileU0 = 0, texTileV0 = 0, texTilePU = 1, texTilePV = 1;
+    if (texTiled) {
+      const cu0 = toImgU(0), cu1 = toImgU(1), cv0 = toImgV(0), cv1 = toImgV(1);
+      texTileU0 = Math.min(0, cu0); texTilePU = Math.max(1, cu1) - texTileU0;
+      texTileV0 = Math.min(0, cv0); texTilePV = Math.max(1, cv1) - texTileV0;
+    }
+    const texOverlap = Math.max(0, Math.min(0.5, (state.globalCopyBlend ?? 20) / 100));
+
     // ── Build instance buffer ──
     this._ensureInstanceCapacity(gridSize);
     const data = this._instanceData;
@@ -791,11 +826,11 @@ class WebGLGridRenderer extends GridRenderer {
     // Scale push offsets when rendering at a different resolution (e.g. video export)
     const pushScale = layoutW / this.p.width;
 
-    for (let row = 0; row < rows; row++) {
-      const gridV = rows > 1 ? row / (rows - 1) : 0.5;
-      for (let col = 0; col < cols; col++) {
-        const index = row * cols + col;
-        const gridU = cols > 1 ? col / (cols - 1) : 0.5;
+    for (let row = 0; row < wRows; row++) {
+      const gridV = rows > 1 ? (row - padT) / (rows - 1) : 0.5;
+      for (let col = 0; col < wCols; col++) {
+        const index = row * wCols + col;
+        const gridU = cols > 1 ? (col - padL) / (cols - 1) : 0.5;
 
         // Scale — influence uses raw push magnitude, position uses scaled
         const po = this._pushOffsets[index];
@@ -811,7 +846,10 @@ class WebGLGridRenderer extends GridRenderer {
 
         // Compute texture UV
         let texU = -1, texV = -1;
-        if (texReady) {
+        if (texTiled) {
+          texU = toImgU(vpOU + gridU * vpSU);
+          texV = toImgV(vpOV + gridV * vpSV);
+        } else if (texReady) {
           let uv_u = vpOU + gridU * vpSU;
           let uv_v = vpOV + gridV * vpSV;
           {
@@ -863,6 +901,7 @@ class WebGLGridRenderer extends GridRenderer {
     this._lastCubeHeight = cubeHeight;
     this._lastCanvasWidth = canvasWidth;
     this._lastCanvasHeight = canvasHeight;
+    this._lastGlobalScale = globalScale;
 
 
 
@@ -922,6 +961,11 @@ class WebGLGridRenderer extends GridRenderer {
     gl.uniform1f(u.u_cornerRadius, Math.min((25 / 100) * minDim, minDim / 2) / (minDim / 2));
     gl.uniform2f(u.u_cellAspect, cubeWidth / cubeHeight, 1.0);
     gl.uniform2f(u.u_cellSize, cubeWidth, cubeHeight);
+    // Global Scale: zoom around the canvas centre
+    gl.uniform3f(u.u_zoom, canvasWidth / 2, canvasHeight / 2, globalScale);
+    gl.uniform1i(u.u_texTiled, texTiled ? 1 : 0);
+    gl.uniform4f(u.u_texTile, texTileU0, texTileV0, texTilePU, texTilePV);
+    gl.uniform1f(u.u_texOverlap, texOverlap);
 
     // Texture / color state
     gl.uniform1i(u.u_hasTexture, texReady ? 1 : 0);
@@ -1308,10 +1352,15 @@ class WebGLGridRenderer extends GridRenderer {
     parts.push(`<?xml version="1.0" encoding="UTF-8"?>\n`);
     parts.push(`<svg width="${vbW.toFixed(2)}" height="${vbH.toFixed(2)}" viewBox="${minX.toFixed(2)} ${minY.toFixed(2)} ${vbW.toFixed(2)} ${vbH.toFixed(2)}" xmlns="http://www.w3.org/2000/svg">\n`);
 
+    // Global Scale: instance positions are in world space — zoom them
+    // around the canvas centre exactly like the vertex shader does.
+    const zs = this._lastGlobalScale || 1;
+    const zcx = cw / 2, zcy = ch / 2;
+
     for (let i = 0; i < count; i++) {
       const off = i * INST_FLOATS;
-      const cx = data[off];
-      const cy = data[off + 1];
+      const cx = zcx + (data[off] - zcx) * zs;
+      const cy = zcy + (data[off + 1] - zcy) * zs;
       const manualScale = data[off + 6];
       let imageScale = data[off + 7];
 
@@ -1338,7 +1387,7 @@ class WebGLGridRenderer extends GridRenderer {
 
       const [r, g, b] = sample(cx, cy);
       const fill = toHex(r, g, b);
-      const d = this._getSquirclePath(cubeW * imageScale, cubeH * imageScale, cornerRadius);
+      const d = this._getSquirclePath(cubeW * imageScale * zs, cubeH * imageScale * zs, cornerRadius);
       parts.push(`  <path d="${d}" transform="translate(${cx.toFixed(2)}, ${cy.toFixed(2)}) scale(${manualScale.toFixed(4)})" fill="${fill}" stroke="none"/>\n`);
     }
     parts.push(`</svg>`);
@@ -1384,6 +1433,7 @@ in float a_imageScale;
 
 uniform vec2 u_resolution;
 uniform vec2 u_cellSize;
+uniform vec3 u_zoom; // xy = zoom centre (px), z = global scale
 uniform sampler2D u_srcTexture;
 uniform sampler2D u_loopStartTexture;
 uniform float u_loopFade;
@@ -1407,6 +1457,51 @@ vec4 sampleSourceTexture(vec2 uv) {
   return current;
 }
 
+// ── Global Scale texture copies ──
+// Repeat the texture layer around the composition with overlapping copies
+// that cross-fade over the overlap band (no hard seams).
+uniform int u_texTiled;
+uniform vec4 u_texTile;     // xy = repeat origin, zw = repeat period (image uv)
+uniform float u_texOverlap; // overlap fraction of the period
+
+vec4 sampleComposite(vec2 uv) {
+  vec4 c = sampleSourceTexture(uv);
+  if (u_loopFade > 0.0) c.rgb = mix(c.rgb, texture(u_loopStartTexture, uv).rgb, u_loopFade);
+  return c;
+}
+
+vec4 sampleCopy(vec2 x) {
+  if (x.x < 0.0 || x.x > 1.0 || x.y < 0.0 || x.y > 1.0) return vec4(0.0);
+  return sampleComposite(x);
+}
+
+vec4 sampleLayer(vec2 X) {
+  if (u_texTiled == 0) return sampleComposite(X);
+  vec2 t0 = u_texTile.xy;
+  vec2 P = max(u_texTile.zw, vec2(1e-4));
+  vec2 d = P * (1.0 - u_texOverlap);
+  vec2 rel = X - t0;
+  vec2 k = floor(rel / d);
+  vec2 f = rel - k * d;          // local coord inside copy k
+  vec2 band = u_texOverlap * P;  // copy k-1 still covers f < band
+  vec2 w = vec2(band.x > 0.0 ? smoothstep(0.0, band.x, f.x) : 1.0,
+                band.y > 0.0 ? smoothstep(0.0, band.y, f.y) : 1.0);
+  vec2 lb = t0 + f;              // sample point in copy k
+  vec2 la = t0 + f + d;          // sample point in copy k-1
+  vec4 acc = vec4(0.0);
+  vec4 c; float ww;
+  ww = w.x * w.y;
+  if (ww > 0.0) { c = sampleCopy(lb); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  ww = (1.0 - w.x) * w.y;
+  if (ww > 0.0) { c = sampleCopy(vec2(la.x, lb.y)); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  ww = w.x * (1.0 - w.y);
+  if (ww > 0.0) { c = sampleCopy(vec2(lb.x, la.y)); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  ww = (1.0 - w.x) * (1.0 - w.y);
+  if (ww > 0.0) { c = sampleCopy(la); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  if (acc.a <= 1e-4) return vec4(0.0);
+  return vec4(acc.rgb / acc.a, acc.a);
+}
+
 void main() {
   v_uv = a_position + 0.5;
   v_texUV = a_texUV;
@@ -1416,14 +1511,10 @@ void main() {
   float iScale = a_imageScale;
 
   // Scale Dark / Scale Light: modulate scale by texture brightness
-  if (u_hasTexture == 1 && a_texUV.x >= 0.0) {
-    vec4 texSample = sampleSourceTexture(a_texUV);
+  if (u_hasTexture == 1 && (u_texTiled == 1 || a_texUV.x >= 0.0)) {
+    vec4 texSample = sampleLayer(a_texUV);
     if (texSample.a < 0.5) { gl_Position = vec4(2.0, 2.0, 0.0, 1.0); return; } // discard transparent
     vec3 tc = texSample.rgb;
-    if (u_loopFade > 0.0) {
-      vec3 startTc = texture(u_loopStartTexture, a_texUV).rgb;
-      tc = mix(tc, startTc, u_loopFade);
-    }
     float br = dot(tc, vec3(0.299, 0.587, 0.114));
     iScale *= u_imgScaleMin + (u_imgScaleMax - u_imgScaleMin) * br;
   }
@@ -1431,6 +1522,8 @@ void main() {
 
   vec2 size = u_cellSize * iScale * a_manualScale;
   vec2 pos = a_offset + a_position * size;
+  // Global Scale: zoom the whole world around the canvas centre
+  pos = u_zoom.xy + (pos - u_zoom.xy) * u_zoom.z;
   vec2 ndc = pos / u_resolution * 2.0 - 1.0;
   ndc.y = -ndc.y;
   gl_Position = vec4(ndc, 0.0, 1.0);
@@ -1641,6 +1734,51 @@ vec4 sampleSourceTexture(vec2 uv) {
   return current;
 }
 
+// ── Global Scale texture copies ──
+// Repeat the texture layer around the composition with overlapping copies
+// that cross-fade over the overlap band (no hard seams).
+uniform int u_texTiled;
+uniform vec4 u_texTile;     // xy = repeat origin, zw = repeat period (image uv)
+uniform float u_texOverlap; // overlap fraction of the period
+
+vec4 sampleComposite(vec2 uv) {
+  vec4 c = sampleSourceTexture(uv);
+  if (u_loopFade > 0.0) c.rgb = mix(c.rgb, texture(u_loopStartTexture, uv).rgb, u_loopFade);
+  return c;
+}
+
+vec4 sampleCopy(vec2 x) {
+  if (x.x < 0.0 || x.x > 1.0 || x.y < 0.0 || x.y > 1.0) return vec4(0.0);
+  return sampleComposite(x);
+}
+
+vec4 sampleLayer(vec2 X) {
+  if (u_texTiled == 0) return sampleComposite(X);
+  vec2 t0 = u_texTile.xy;
+  vec2 P = max(u_texTile.zw, vec2(1e-4));
+  vec2 d = P * (1.0 - u_texOverlap);
+  vec2 rel = X - t0;
+  vec2 k = floor(rel / d);
+  vec2 f = rel - k * d;          // local coord inside copy k
+  vec2 band = u_texOverlap * P;  // copy k-1 still covers f < band
+  vec2 w = vec2(band.x > 0.0 ? smoothstep(0.0, band.x, f.x) : 1.0,
+                band.y > 0.0 ? smoothstep(0.0, band.y, f.y) : 1.0);
+  vec2 lb = t0 + f;              // sample point in copy k
+  vec2 la = t0 + f + d;          // sample point in copy k-1
+  vec4 acc = vec4(0.0);
+  vec4 c; float ww;
+  ww = w.x * w.y;
+  if (ww > 0.0) { c = sampleCopy(lb); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  ww = (1.0 - w.x) * w.y;
+  if (ww > 0.0) { c = sampleCopy(vec2(la.x, lb.y)); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  ww = w.x * (1.0 - w.y);
+  if (ww > 0.0) { c = sampleCopy(vec2(lb.x, la.y)); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  ww = (1.0 - w.x) * (1.0 - w.y);
+  if (ww > 0.0) { c = sampleCopy(la); acc += vec4(c.rgb * c.a, c.a) * ww; }
+  if (acc.a <= 1e-4) return vec4(0.0);
+  return vec4(acc.rgb / acc.a, acc.a);
+}
+
 // ═══ Simplex 3D Noise ══════════════════════════════════════
 
 vec3 _mod289v(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
@@ -1809,14 +1947,10 @@ void main() {
   float brightness = 1.0;
 
   // ── Texture Sampling ──
-  if(u_hasTexture==1 && v_texUV.x>=0.0) {
-    vec4 tx = sampleSourceTexture(v_texUV);
+  if(u_hasTexture==1 && (u_texTiled==1 || v_texUV.x>=0.0)) {
+    vec4 tx = sampleLayer(v_texUV);
     if (tx.a < 0.5) discard;
     vec3 tc = tx.rgb;
-    if (u_loopFade > 0.0) {
-      vec3 startTc = texture(u_loopStartTexture, v_texUV).rgb;
-      tc = mix(tc, startTc, u_loopFade);
-    }
 
     // Hue offset with greyscale colorization
     if(u_imageHueOffset!=0.0) {

@@ -96,69 +96,162 @@ class GridRenderer {
   }
 
   /**
+   * Global Scale (zoom) factor: 1 = original view, < 1 = zoomed out onto an
+   * infinite canvas (extra tabs fill the space around the composition).
+   */
+  _getGlobalScale(state) {
+    const v = parseFloat(state && state.globalScale);
+    if (!isFinite(v) || v <= 0) return 1;
+    return Math.max(0.05, v / 100);
+  }
+
+  /**
+   * Integer dimensions of the world grid: the core grid (composition) plus
+   * extra columns/rows on each side so the zoomed-out view stays filled.
+   * Always keyed to the live preview so export renders (same layout, other
+   * resolution) index the same per-cell arrays.
+   */
+  _getWorldDims(state) {
+    const p = this.p;
+    const cols = state.gridDensity || 60;
+    const canvasW = p.width, canvasH = p.height;
+    const layoutW = (this._layoutCore && this._layoutCore.w) || canvasW;
+    const layoutH = (this._layoutCore && this._layoutCore.h) || canvasH;
+    const cubeH = layoutW / (cols * 4.4);
+    const cubeW = cubeH * 4;
+    const sp = cubeH * 0.1;
+    const rows = Math.ceil(layoutH / (cubeH + sp)) + 1;
+    const s = this._getGlobalScale(state);
+    const tiled = s < 0.999;
+    let padL = 0, padR = 0, padT = 0, padB = 0;
+    if (tiled) {
+      const stepX = cubeW + sp, stepY = cubeH + sp;
+      const totalW = cols * cubeW + (cols - 1) * sp;
+      const totalH = rows * cubeH + (rows - 1) * sp;
+      const offX = (canvasW - totalW) * ((state.gridOffsetX ?? 50) / 100);
+      const offY = (canvasH - totalH) * ((state.gridOffsetY ?? 50) / 100);
+      const cx = canvasW / 2, cy = canvasH / 2;
+      // Visible world rect for the zoomed view
+      const wx0 = cx - cx / s, wx1 = cx + (canvasW - cx) / s;
+      const wy0 = cy - cy / s, wy1 = cy + (canvasH - cy) / s;
+      // Margin cells cover motion push / scale overshoot at the edges.
+      // Quantize to multiples of 4 so the grid resizes rarely while the
+      // slider moves, and padT stays even (keeps the row stagger parity).
+      const margin = 3, q = 4;
+      const quant = (n) => Math.ceil(Math.max(0, n) / q) * q;
+      padL = quant((offX - wx0) / stepX + margin);
+      padR = quant((wx1 - (offX + totalW)) / stepX + margin);
+      padT = quant((offY - wy0) / stepY + margin);
+      padB = quant((wy1 - (offY + totalH)) / stepY + margin);
+    }
+    return {
+      cols, rows, padL, padR, padT, padB,
+      wCols: cols + padL + padR,
+      wRows: rows + padT + padB,
+      s, tiled,
+    };
+  }
+
+  /**
+   * Pixel geometry of the world grid for a given canvas / layout size.
+   */
+  _getWorldGeometry(dims, state, canvasW, canvasH, layoutW) {
+    const { cols, rows, padL, padT } = dims;
+    const cubeHeight = layoutW / (cols * 4.4);
+    const cubeWidth = cubeHeight * 4;
+    const spacingX = cubeHeight * 0.1, spacingY = cubeHeight * 0.1;
+    const stepX = cubeWidth + spacingX, stepY = cubeHeight + spacingY;
+    const totalWidth = cols * cubeWidth + (cols - 1) * spacingX;
+    const totalHeight = rows * cubeHeight + (rows - 1) * spacingY;
+    const gridOffsetX = state.gridOffsetX ?? 50, gridOffsetY = state.gridOffsetY ?? 50;
+    const coreOffsetX = (canvasW - totalWidth) * (gridOffsetX / 100);
+    const coreOffsetY = (canvasH - totalHeight) * (gridOffsetY / 100);
+    return {
+      cubeWidth, cubeHeight, spacingX, spacingY, stepX, stepY,
+      totalWidth, totalHeight, gridOffsetX, gridOffsetY,
+      coreOffsetX, coreOffsetY,
+      offsetX: coreOffsetX - padL * stepX,
+      offsetY: coreOffsetY - padT * stepY,
+    };
+  }
+
+  /**
+   * Convert a canvas (screen) position to world coordinates, undoing the
+   * Global Scale zoom around the canvas centre.
+   */
+  screenToWorld(x, y) {
+    const s = this._getGlobalScale(stateManager.getRef());
+    if (Math.abs(s - 1) < 1e-4) return { x, y };
+    const cx = this.p.width / 2, cy = this.p.height / 2;
+    return { x: cx + (x - cx) / s, y: cy + (y - cy) / s };
+  }
+
+  /**
    * Get current grid layout info for mode computations
    */
   getGridInfo() {
     const p = this.p;
     const state = stateManager.getRef();
-    const cols = state.gridDensity || 60;
     // Cube size + grid extent are keyed to the unpadded composition
     // (layoutCore) so motion padding doesn't shift cube positions out from
     // under the cursor — must match what WebGLGridRenderer renders with.
     const layoutW = (this._layoutCore && this._layoutCore.w) || p.width;
     const layoutH = (this._layoutCore && this._layoutCore.h) || p.height;
-    const cubeHeight = layoutW / (cols * 4.4);
-    const cubeWidth = cubeHeight * 4;
-    const spacingX = cubeHeight * 0.1;
-    const spacingY = cubeHeight * 0.1;
-    const rows = Math.ceil(layoutH / (cubeHeight + spacingY)) + 1;
-    const gridSize = cols * rows;
-
-    const totalWidth = cols * cubeWidth + (cols - 1) * spacingX;
-    const totalHeight = rows * cubeHeight + (rows - 1) * spacingY;
-
-    const gridOffsetX = state.gridOffsetX ?? 50;
-    const gridOffsetY = state.gridOffsetY ?? 50;
-    const offsetX = (p.width - totalWidth) * (gridOffsetX / 100);
-    const offsetY = (p.height - totalHeight) * (gridOffsetY / 100);
+    const dims = this._getWorldDims(state);
+    const g = this._getWorldGeometry(dims, state, p.width, p.height, layoutW);
 
     return {
-      cols, rows, gridSize,
-      cubeWidth, cubeHeight, spacingX, spacingY,
-      offsetX, offsetY,
-      canvasWidth: p.width, canvasHeight: p.height
+      cols: dims.wCols, rows: dims.wRows, gridSize: dims.wCols * dims.wRows,
+      cubeWidth: g.cubeWidth, cubeHeight: g.cubeHeight,
+      spacingX: g.spacingX, spacingY: g.spacingY,
+      offsetX: g.offsetX, offsetY: g.offsetY,
+      canvasWidth: p.width, canvasHeight: p.height,
+      // Auto motion sources repeat with the composition when zoomed out
+      tile: dims.tiled ? { x: layoutW, y: layoutH } : null,
+      dims,
     };
+  }
+
+  /**
+   * Map new world-grid indices to old ones so per-cell motion state survives
+   * a grid resize (e.g. while the Global Scale slider moves).
+   */
+  _buildRemap(oldD, newD) {
+    const map = new Int32Array(newD.wCols * newD.wRows).fill(-1);
+    if (!oldD || oldD.cols !== newD.cols || oldD.rows !== newD.rows) return map;
+    const dr = oldD.padT - newD.padT, dc = oldD.padL - newD.padL;
+    for (let r = 0; r < newD.wRows; r++) {
+      const orow = r + dr;
+      if (orow < 0 || orow >= oldD.wRows) continue;
+      for (let c = 0; c < newD.wCols; c++) {
+        const ocol = c + dc;
+        if (ocol < 0 || ocol >= oldD.wCols) continue;
+        map[r * newD.wCols + c] = orow * oldD.wCols + ocol;
+      }
+    }
+    return map;
   }
 
   /**
    * Apply manual scale at a position (click+drag when paused)
    */
   applyManualScale(mouseX, mouseY, isGrow, deltaTime) {
-    const state = stateManager.getRef();
-    const cols = state.gridDensity || 60;
-    const layoutW = (this._layoutCore && this._layoutCore.w) || this.p.width;
-    const cubeHeight = layoutW / (cols * 4.4);
-    const cubeWidth = cubeHeight * 4;
-    const spacingX = cubeHeight * 0.1;
-    const spacingY = cubeHeight * 0.1;
-    const rows = Math.ceil(this.p.height / (cubeHeight + spacingY)) + 1;
+    if (!this._posX) return;
+    const w = this.screenToWorld(mouseX, mouseY);
+    const cubeWidth = this._lastCubeWidth || 0;
+    const cubeHeight = this._lastCubeHeight || 0;
     const radius = 150;
     const rate = isGrow ? 2.0 : -2.0;
+    const n = Math.min(this._posX.length, this._manualScaleOffsets.length);
 
-    for (let row = 0; row < rows; row++) {
-      for (let col = 0; col < cols; col++) {
-        const index = row * cols + col;
-        if (index >= this._posX.length) continue;
-        const cx = this._posX[index] + cubeWidth / 2;
-        const cy = this._posY[index] + cubeHeight / 2;
-        const dx = mouseX - cx;
-        const dy = mouseY - cy;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist < radius) {
-          const falloff = 1 - (dist / radius);
-          const current = this._manualScaleOffsets[index] ?? 1;
-          this._manualScaleOffsets[index] = Math.max(0.01, current + rate * falloff * deltaTime);
-        }
+    for (let index = 0; index < n; index++) {
+      const dx = w.x - (this._posX[index] + cubeWidth / 2);
+      const dy = w.y - (this._posY[index] + cubeHeight / 2);
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < radius) {
+        const falloff = 1 - (dist / radius);
+        const current = this._manualScaleOffsets[index] ?? 1;
+        this._manualScaleOffsets[index] = Math.max(0.01, current + rate * falloff * deltaTime);
       }
     }
   }
@@ -201,21 +294,29 @@ class GridRenderer {
     this.time += deltaTime;
 
     const state = stateManager.getRef();
-    const cols = state.gridDensity || 60;
-    const cubeHeightU = this.p.width / (cols * 4.4);
-    const rows = Math.ceil(this.p.height / (cubeHeightU * 1.1)) + 1;
-    const gridSize = cols * rows;
+    const dims = this._getWorldDims(state);
+    const gridSize = dims.wCols * dims.wRows;
+    const dimsKey = `${dims.cols}|${dims.rows}|${dims.padL}|${dims.padR}|${dims.padT}|${dims.padB}`;
 
-    // Initialize or resize push offsets and scale values arrays
-    if (gridSize !== this._lastGridSize) {
-      this._pushOffsets = [];
-      this._scaleValues = [];
-      this._manualScaleOffsets = [];
+    // Initialize or resize push offsets and scale values arrays. Existing
+    // per-cell state is carried over (by grid position) so motion survives
+    // world-grid resizes from Global Scale changes.
+    if (dimsKey !== this._lastDimsKey || gridSize !== this._pushOffsets.length) {
+      const map = this._buildRemap(this._worldDims, dims);
+      const oldPush = this._pushOffsets, oldScale = this._scaleValues, oldManual = this._manualScaleOffsets;
+      this._pushOffsets = new Array(gridSize);
+      this._scaleValues = new Array(gridSize);
+      this._manualScaleOffsets = new Array(gridSize);
       for (let i = 0; i < gridSize; i++) {
-        this._pushOffsets.push({ x: 0, y: 0 });
-        this._scaleValues.push(1);
-        this._manualScaleOffsets.push(1.0);
+        const o = map[i];
+        const op = o >= 0 ? oldPush[o] : null;
+        this._pushOffsets[i] = op ? { x: op.x, y: op.y } : { x: 0, y: 0 };
+        this._scaleValues[i] = o >= 0 && oldScale[o] !== undefined ? oldScale[o] : 1;
+        this._manualScaleOffsets[i] = o >= 0 && oldManual[o] !== undefined ? oldManual[o] : 1.0;
       }
+      if (this._activeMode && this._activeMode.remapGrid) this._activeMode.remapGrid(map, gridSize);
+      this._worldDims = dims;
+      this._lastDimsKey = dimsKey;
       this._lastGridSize = gridSize;
     }
 

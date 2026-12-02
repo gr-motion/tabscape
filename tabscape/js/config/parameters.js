@@ -27,6 +27,28 @@ const PARAMETER_CONFIG = [
     defaultValue: 60
   },
   {
+    id: 'globalScale',
+    label: 'Global Scale',
+    description: 'Zoom the whole composition out onto an infinite canvas. Texture, mask and auto motion repeat around it.',
+    group: 'Tabs',
+    type: 'slider',
+    min: 25,
+    max: 100,
+    step: 1,
+    defaultValue: 100
+  },
+  {
+    id: 'globalCopyBlend',
+    label: 'Copy Blend',
+    description: 'Overlap of the repeated texture copies when zoomed out. Copies cross-fade over this band so edges stay soft.',
+    group: 'Tabs',
+    type: 'slider',
+    min: 0,
+    max: 50,
+    step: 1,
+    defaultValue: 20
+  },
+  {
     id: 'scaleMin',
     label: 'Base Scale',
     description: 'Tab size at rest (no motion)',

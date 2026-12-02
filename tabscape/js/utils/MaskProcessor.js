@@ -30,7 +30,7 @@ class MaskProcessor {
    * Compute ring mask (ported from loop-generator-v4).
    * Returns Float32Array of mask values (0-1) per cell.
    */
-  computeRingMask(cols, rows, posX, posY, cubeW, cubeH, canvasW, canvasH, state, layoutW, layoutH, noiseEvolution = 0) {
+  computeRingMask(cols, rows, posX, posY, cubeW, cubeH, canvasW, canvasH, state, layoutW, layoutH, noiseEvolution = 0, tiled = false) {
     const gridSize = cols * rows;
     this._ensureSize(gridSize);
 
@@ -74,12 +74,27 @@ class MaskProcessor {
       }
     }
 
+    // Zoomed out (Global Scale < 100): the ring repeats with the
+    // composition. Period = layout size, grown if the ring itself is bigger
+    // so copies never cut into each other.
+    let periodX = 0, periodY = 0;
+    if (tiled) {
+      const extent = 2 * (baseOuterEdge + outerFalloffWidth * 0.7 + ringOuterNoise);
+      const refH = (layoutH && layoutH > 0) ? layoutH : canvasH;
+      periodX = Math.max(refW, extent);
+      periodY = Math.max(refH, extent);
+    }
+
     // Per-cell ring influence
     for (let i = 0; i < gridSize; i++) {
       const centerX = posX[i] + cubeW / 2;
       const centerY = posY[i] + cubeH / 2;
-      const dx = centerX - ringCX;
-      const dy = centerY - ringCY;
+      let dx = centerX - ringCX;
+      let dy = centerY - ringCY;
+      if (periodX > 0) {
+        dx = WorldTiling.wrap(dx, periodX);
+        dy = WorldTiling.wrap(dy, periodY);
+      }
       const dist = Math.sqrt(dx * dx + dy * dy);
 
       let innerEdge = baseInnerEdge;

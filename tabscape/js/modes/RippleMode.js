@@ -49,6 +49,9 @@ class RippleMode extends BaseMode {
     this._canvasHeight = gridInfo.canvasHeight;
 
     const { cols, rows, cubeWidth, cubeHeight, spacingX, spacingY, offsetX, offsetY } = gridInfo;
+    // Zoomed out (Global Scale < 100): auto nulls and their ripples repeat
+    // with the composition so the surrounding copies move too.
+    const tile = gridInfo.tile || null;
 
     if (forceDriver === 'noise' || forceDriver === 'null') {
       // ── Null-driven mode ──
@@ -132,7 +135,7 @@ class RippleMode extends BaseMode {
               // Check if we just crossed this spawn time
               if ((prevTime < spawnTime && loopTime >= spawnTime) ||
                   (prevTime > loopTime && (prevTime < spawnTime || loopTime >= spawnTime))) {
-                this._rippleManager.addRipple(nulls[n].x, nulls[n].y);
+                this._rippleManager.addRipple(nulls[n].x, nulls[n].y, tile);
               }
             }
           }
@@ -144,7 +147,7 @@ class RippleMode extends BaseMode {
             const jitter = baseInterval * 0.3 * Math.sin(n * 137.5 + this._time * 0.7);
             if (this._nullTimers[n] >= baseInterval + jitter) {
               this._nullTimers[n] = 0;
-              this._rippleManager.addRipple(nulls[n].x, nulls[n].y);
+              this._rippleManager.addRipple(nulls[n].x, nulls[n].y, tile);
             }
           }
         }
@@ -161,13 +164,14 @@ class RippleMode extends BaseMode {
           // Accumulate influence from all nulls
           let maxInfluence = 0;
           for (let n = 0; n < nulls.length; n++) {
-            const dx = cx - nulls[n].x;
-            const dy = cy - nulls[n].y;
+            let dx = cx - nulls[n].x;
+            let dy = cy - nulls[n].y;
+            if (tile) { dx = WorldTiling.wrap(dx, tile.x); dy = WorldTiling.wrap(dy, tile.y); }
             const dist = Math.sqrt(dx * dx + dy * dy);
 
             if (dist >= cursorRadius || dist < 0.001) continue;
 
-            const falloff = ct.getFalloffAt(nulls[n].x, nulls[n].y, cx, cy, cursorRadius, cursorFalloff);
+            const falloff = ct.getFalloffAt(cx - dx, cy - dy, cx, cy, cursorRadius, cursorFalloff);
             const nv = nullVelocities[n];
             const normalizedSpeed = Math.min(1, nv.speed / 800);
             const speedGate = Math.min(1, normalizedSpeed * 3.33);

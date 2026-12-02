@@ -49,13 +49,16 @@ class RippleManager {
    * @param {number} x - X position in canvas space
    * @param {number} y - Y position in canvas space
    */
-  addRipple(x, y) {
+  addRipple(x, y, period = null) {
     const ripple = {
       x: x,
       y: y,
       radius: 0,
       startTime: this._now(),
-      active: true
+      active: true,
+      // Periodic ripples (auto pulses while zoomed out) repeat with the
+      // composition: { x, y } tile size, or null for a single ripple.
+      period: period || null
     };
 
     this.ripples.push(ripple);
@@ -112,37 +115,30 @@ class RippleManager {
     let totalInfluence = 0;
 
     for (const ripple of this.ripples) {
-      const dx = x - ripple.x;
-      const dy = y - ripple.y;
+      // Decay based on how far the ripple has traveled
+      const decayFactor = Math.exp(-ripple.radius * decay / 1000);
+      const reach = ripple.radius + rippleWidth * 2;
+      WorldTiling.forEachImage(x - ripple.x, y - ripple.y, ripple.period, reach, (dx, dy) => {
+        // Circular distance - outer edge is always circular
+        const distance = Math.sqrt(dx * dx + dy * dy);
 
-      // Circular distance - outer edge is always circular
-      const distance = Math.sqrt(dx * dx + dy * dy);
+        // Handle inside vs outside of ring separately for "O" shape:
+        // - Outside: always use base width (circular outer edge)
+        // - Inside: use directional width (elliptical inner edge)
+        const isOutside = distance > ripple.radius;
+        const distanceFromRing = Math.abs(distance - ripple.radius);
 
-      // Handle inside vs outside of ring separately for "O" shape:
-      // - Outside: always use base width (circular outer edge)
-      // - Inside: use directional width (elliptical inner edge)
-      const isOutside = distance > ripple.radius;
-      const distanceFromRing = Math.abs(distance - ripple.radius);
+        const effectiveWidth = isOutside
+          ? rippleWidth
+          : this._getDirectionalWidth(dx, dy, distance, rippleWidth, stretch);
 
-      let effectiveWidth;
-      if (isOutside) {
-        // Outside the ring - use base width for circular outer edge
-        effectiveWidth = rippleWidth;
-      } else {
-        // Inside the ring - use directional width for elliptical inner edge
-        effectiveWidth = this._getDirectionalWidth(dx, dy, distance, rippleWidth, stretch);
-      }
-
-      // Only affect points within the effective width
-      if (distanceFromRing < effectiveWidth) {
-        // Smooth falloff from ring center, normalized to the effective width
-        const ringInfluence = 1 - (distanceFromRing / effectiveWidth);
-
-        // Decay based on how far the ripple has traveled
-        const decayFactor = Math.exp(-ripple.radius * decay / 1000);
-
-        totalInfluence += ringInfluence * decayFactor;
-      }
+        // Only affect points within the effective width
+        if (distanceFromRing < effectiveWidth) {
+          // Smooth falloff from ring center, normalized to the effective width
+          const ringInfluence = 1 - (distanceFromRing / effectiveWidth);
+          totalInfluence += ringInfluence * decayFactor;
+        }
+      });
     }
 
     // Clamp to 0-1
@@ -201,36 +197,31 @@ class RippleManager {
     const data = [];
 
     for (const ripple of this.ripples) {
-      const dx = x - ripple.x;
-      const dy = y - ripple.y;
+      const reach = ripple.radius + rippleWidth * 2;
+      // Match the getInfluence() decay so push fades with distance travelled.
+      const decayFactor = decay > 0 ? Math.exp(-ripple.radius * decay / 1000) : 1;
+      WorldTiling.forEachImage(x - ripple.x, y - ripple.y, ripple.period, reach, (dx, dy) => {
+        // Circular distance - outer edge is always circular
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        const isOutside = distance > ripple.radius;
+        const distanceFromRing = Math.abs(distance - ripple.radius);
 
-      // Circular distance - outer edge is always circular
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      const isOutside = distance > ripple.radius;
-      const distanceFromRing = Math.abs(distance - ripple.radius);
+        // Same logic as getInfluence - circular outside, elliptical inside
+        const effectiveWidth = isOutside
+          ? rippleWidth
+          : this._getDirectionalWidth(dx, dy, distance, rippleWidth, stretch);
 
-      // Same logic as getInfluence - circular outside, elliptical inside
-      let effectiveWidth;
-      if (isOutside) {
-        effectiveWidth = rippleWidth;
-      } else {
-        effectiveWidth = this._getDirectionalWidth(dx, dy, distance, rippleWidth, stretch);
-      }
-
-      if (distanceFromRing < effectiveWidth) {
-        const ringInfluence = 1 - (distanceFromRing / effectiveWidth);
-        const angle = Math.atan2(dy, dx);
-        // Match the getInfluence() decay so push fades with distance travelled.
-        const decayFactor = decay > 0 ? Math.exp(-ripple.radius * decay / 1000) : 1;
-
-        data.push({
-          influence: ringInfluence * decayFactor,
-          angle: angle,
-          radius: ripple.radius,
-          distance: distance,
-          isInside: !isOutside
-        });
-      }
+        if (distanceFromRing < effectiveWidth) {
+          const ringInfluence = 1 - (distanceFromRing / effectiveWidth);
+          data.push({
+            influence: ringInfluence * decayFactor,
+            angle: Math.atan2(dy, dx),
+            radius: ripple.radius,
+            distance: distance,
+            isInside: !isOutside
+          });
+        }
+      });
     }
 
     return data;
@@ -262,7 +253,7 @@ class RippleManager {
    * Captures each ripple's position and current radius.
    */
   getSerializable() {
-    return this.ripples.map(r => ({ x: r.x, y: r.y, radius: r.radius }));
+    return this.ripples.map(r => ({ x: r.x, y: r.y, radius: r.radius, period: r.period || null }));
   }
 
   /**
@@ -278,7 +269,8 @@ class RippleManager {
       y: r.y,
       radius: r.radius,
       startTime: now - (r.radius / speed) * 1000,
-      active: true
+      active: true,
+      period: r.period || null
     }));
   }
 }

@@ -403,7 +403,8 @@ class App {
                             p.mouseY >= 0 && p.mouseY <= p.height;
           if (isInCanvas) {
             const state = stateManager.getRef();
-            self.renderer._activeMode.onMousePressed(p.mouseX, p.mouseY, state);
+            const wm = self.renderer.screenToWorld(p.mouseX, p.mouseY);
+            self.renderer._activeMode.onMousePressed(wm.x, wm.y, state);
           }
         }
       };
@@ -412,7 +413,9 @@ class App {
         // Only update dynamics when not paused
         if (!self.isPaused) {
           const deltaTime = p.deltaTime / 1000;
-          cursorTracker.update(p.mouseX, p.mouseY, deltaTime);
+          // Motion runs in world space: undo the Global Scale zoom
+          const wm = self.renderer ? self.renderer.screenToWorld(p.mouseX, p.mouseY) : { x: p.mouseX, y: p.mouseY };
+          cursorTracker.update(wm.x, wm.y, deltaTime);
 
           const isInCanvas = p.mouseX >= 0 && p.mouseX <= p.width &&
                             p.mouseY >= 0 && p.mouseY <= p.height;

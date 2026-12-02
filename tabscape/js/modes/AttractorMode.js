@@ -91,6 +91,10 @@ class AttractorMode extends BaseMode {
 
     const { cols, rows, cubeWidth, cubeHeight, spacingX, spacingY, offsetX, offsetY } = gridInfo;
     const radiusSq = radius * radius;
+    // Zoomed out (Global Scale < 100): auto nulls and their pulses repeat
+    // with the composition; the cursor stays a single local source.
+    const tile = gridInfo.tile || null;
+    this._lastScaleMin = scaleMin;
 
     // Build list of force source positions + per-source velocity
     const sources = [];
@@ -107,7 +111,7 @@ class AttractorMode extends BaseMode {
         // Position mode: single fixed null at user-specified coordinates
         const px = (state.nullPositionX ?? 50) / 100 * this._canvasWidth;
         const py = (state.nullPositionY ?? 50) / 100 * this._canvasHeight;
-        sources.push({ x: px, y: py });
+        sources.push({ x: px, y: py, periodic: !!tile });
         sourceVelX.push(0);
         sourceVelY.push(0);
       } else {
@@ -136,7 +140,7 @@ class AttractorMode extends BaseMode {
 
           const px = this._canvasWidth / 2 + nx;
           const py = this._canvasHeight / 2 + ny;
-          sources.push({ x: px, y: py });
+          sources.push({ x: px, y: py, periodic: !!tile });
 
           // Compute null velocity from frame delta
           if (this._hasNullPrev && dt > 0) {
@@ -177,7 +181,7 @@ class AttractorMode extends BaseMode {
             const prevTime = ((loopTime - dt) % loopDuration + loopDuration) % loopDuration;
             if ((prevTime < spawnTime && loopTime >= spawnTime) ||
                 (prevTime > loopTime && (prevTime < spawnTime || loopTime >= spawnTime))) {
-              this._pulses.push({ x: sources[n].x, y: sources[n].y, radius: 0 });
+              this._pulses.push({ x: sources[n].x, y: sources[n].y, radius: 0, period: sources[n].periodic ? tile : null });
             }
           }
         }
@@ -189,7 +193,7 @@ class AttractorMode extends BaseMode {
           const jitter = baseInterval * 0.3 * Math.sin(n * 137.5 + this._time * 0.7);
           if (this._nullPulseTimers[n] >= baseInterval + jitter) {
             this._nullPulseTimers[n] = 0;
-            this._pulses.push({ x: sources[n].x, y: sources[n].y, radius: 0 });
+            this._pulses.push({ x: sources[n].x, y: sources[n].y, radius: 0, period: sources[n].periodic ? tile : null });
           }
         }
       }
@@ -220,8 +224,12 @@ class AttractorMode extends BaseMode {
         let maxFalloff = 0;
 
         for (let s = 0; s < sources.length; s++) {
-          const ddx = cx - sources[s].x;
-          const ddy = cy - sources[s].y;
+          let ddx = cx - sources[s].x;
+          let ddy = cy - sources[s].y;
+          if (sources[s].periodic && tile) {
+            ddx = WorldTiling.wrap(ddx, tile.x);
+            ddy = WorldTiling.wrap(ddy, tile.y);
+          }
           const distSq = ddx * ddx + ddy * ddy;
 
           if (distSq < radiusSq && distSq > 0.01) {
@@ -261,22 +269,22 @@ class AttractorMode extends BaseMode {
         if (hasPulses) {
           for (let p = 0; p < this._pulses.length; p++) {
             const pulse = this._pulses[p];
-            const pdx = cx - pulse.x;
-            const pdy = cy - pulse.y;
-            const pDist = Math.sqrt(pdx * pdx + pdy * pdy);
-            const distFromRing = Math.abs(pDist - pulse.radius);
+            const decayFactor = Math.exp(-pulse.radius * 2 / 1000);
+            WorldTiling.forEachImage(cx - pulse.x, cy - pulse.y, pulse.period, pulse.radius + pulseWidth, (pdx, pdy) => {
+              const pDist = Math.sqrt(pdx * pdx + pdy * pdy);
+              const distFromRing = Math.abs(pDist - pulse.radius);
 
-            if (distFromRing < pulseWidth) {
-              const ringInfluence = 1 - (distFromRing / pulseWidth);
-              const decayFactor = Math.exp(-pulse.radius * 2 / 1000);
-              const influence = ringInfluence * decayFactor * pulseNorm;
+              if (distFromRing < pulseWidth) {
+                const ringInfluence = 1 - (distFromRing / pulseWidth);
+                const influence = ringInfluence * decayFactor * pulseNorm;
 
-              if (pDist > 0.01) {
-                pulsePushX += (pdx / pDist) * influence * repulsion * 0.5;
-                pulsePushY += (pdy / pDist) * influence * repulsion * 0.5;
+                if (pDist > 0.01) {
+                  pulsePushX += (pdx / pDist) * influence * repulsion * 0.5;
+                  pulsePushY += (pdy / pDist) * influence * repulsion * 0.5;
+                }
+                if (influence > pulseScaleBoost) pulseScaleBoost = influence;
               }
-              if (influence > pulseScaleBoost) pulseScaleBoost = influence;
-            }
+            });
           }
         }
 
@@ -345,6 +353,33 @@ class AttractorMode extends BaseMode {
 
   setPaused(paused) {
     this._isPaused = paused;
+  }
+
+  /**
+   * Carry spring state over when the world grid is resized (Global Scale).
+   * map[newIndex] = oldIndex or -1 for cells that did not exist before.
+   */
+  remapGrid(map, size) {
+    if (!this._springPushX) return;
+    const restScale = this._lastScaleMin ?? 1;
+    const remap = (sa, fill) => {
+      const out = new SpringArray(size);
+      for (let i = 0; i < size; i++) {
+        const o = map[i];
+        if (o >= 0 && o < sa.length) {
+          out.current[i] = sa.current[o];
+          out.velocity[i] = sa.velocity[o];
+          out.target[i] = sa.target[o];
+        } else if (fill) {
+          out.current[i] = fill;
+          out.target[i] = fill;
+        }
+      }
+      return out;
+    };
+    this._springPushX = remap(this._springPushX, 0);
+    this._springPushY = remap(this._springPushY, 0);
+    this._springScale = remap(this._springScale, restScale);
   }
 
   onMousePressed(x, y, state) {
