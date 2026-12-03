@@ -1140,11 +1140,12 @@ class ParameterPanel extends ParameterPanelBase {
     };
     const htmlMaskToggle = makeExportToggle('exportHtmlMask');
     const htmlDispToggle = makeExportToggle('exportHtmlDisplacement');
+    const htmlLoopToggle = makeExportToggle('exportHtmlLoop');
     const htmlQualitySelect = document.createElement('select');
     htmlQualitySelect.id = 'exportHtmlQuality';
     htmlQualitySelect.className = 'parameter__select';
     htmlQualitySelect.innerHTML = '<option value="compact">Compact (10 fps)</option><option value="high">High (30 fps)</option>';
-    this._htmlExportToggles = { mask: htmlMaskToggle, displacement: htmlDispToggle, quality: htmlQualitySelect };
+    this._htmlExportToggles = { mask: htmlMaskToggle, displacement: htmlDispToggle, loop: htmlLoopToggle, quality: htmlQualitySelect };
 
     const closeSettingsPopup = () => {
       // Move the selects back to the hidden host so id lookups still resolve.
@@ -1194,7 +1195,7 @@ class ParameterPanel extends ParameterPanelBase {
       if (formatSelect.value === 'html') {
         const qRow = makeRow('Quality', htmlQualitySelect);
         if (qRow) { settingsPopup.appendChild(qRow); htmlRows++; }
-        for (const [labelText, toggle] of [['Mask', htmlMaskToggle], ['Displacement', htmlDispToggle]]) {
+        for (const [labelText, toggle] of [['Mask', htmlMaskToggle], ['Displacement', htmlDispToggle], ['Loop', htmlLoopToggle]]) {
           const row = document.createElement('label');
           row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:calc(14px * var(--s));cursor:pointer;';
           const lbl = document.createElement('span');
@@ -1440,6 +1441,7 @@ class ParameterPanel extends ParameterPanelBase {
         includeMask: toggles.mask ? toggles.mask.checked : true,
         includeDisplacement: toggles.displacement ? toggles.displacement.checked : true,
         quality: toggles.quality ? toggles.quality.value : 'compact',
+        loop: toggles.loop ? toggles.loop.checked : true,
       });
       const blob = new Blob([html], { type: 'text/html' });
       const url = URL.createObjectURL(blob);

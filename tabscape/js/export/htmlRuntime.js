@@ -576,6 +576,7 @@
   const bg = D.state.backgroundColor || '#FFFEF7';
   const bgR = parseInt(bg.slice(1, 3), 16) / 255, bgG = parseInt(bg.slice(3, 5), 16) / 255, bgB = parseInt(bg.slice(5, 7), 16) / 255;
   const pushScale = M.layoutW / W;
+  const loopOn = M.loop !== false;
   let last = performance.now(), texTime = 0, evoPhase = 0;
   applyMotion();
   setMode(state.effectMode === 'attractor' ? 'attractor' : 'ripple');
@@ -589,7 +590,7 @@
 
     if (!paused) {
       if (motion && motion.duration > 0) {
-        motionTime = (motionTime + dt) % motion.duration;
+        motionTime = loopOn ? (motionTime + dt) % motion.duration : Math.min(motion.duration, motionTime + dt);
         applyMotion();
         const wanted = state.effectMode === 'attractor' ? 'attractor' : 'ripple';
         if (wanted !== activeModeName) setMode(wanted);
@@ -599,6 +600,8 @@
       if (rippleManager.hasActiveRipples()) rippleManager.update(state.rippleSpeed || 300);
       updatePhysics(dt);
       texTime += dt;
+      // Loop off: texture / mask / displacement stop on their last frame
+      if (!loopOn && M.duration > 0) texTime = Math.min(texTime, M.duration - 0.001);
       evoPhase += dt * Math.max(0, Math.min(1, parseFloat(state.maskNoiseEvolutionSpeed) || 0));
     }
 
