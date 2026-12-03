@@ -53,8 +53,12 @@ class HTMLExporter {
   // stays under it wins. Mask / displacement use their own tolerances.
   static get TEXTURE_TOLERANCE() { return 0.09; }
 
-  async export({ includeMask = true, includeDisplacement = true } = {}) {
+  async export({ includeMask = true, includeDisplacement = true, quality = 'compact' } = {}) {
     this._cancelled = false;
+    // 'high': 30 fps bake, a keyframe per baked frame allowed, tight tolerances
+    // (finer texture/mask grid, bigger file). 'compact': smallest file that looks right.
+    const hi = quality === 'high';
+    const bakeFps = hi ? 30 : HTMLExporter.BAKE_FPS;
     const renderer = this.renderer;
     const sampler = this.sampler;
     const state = stateManager.getRef();
@@ -87,7 +91,7 @@ class HTMLExporter {
     const probe = renderer.bakeHTMLFrame();
     if (!probe) throw new Error('Renderer is not ready');
     const cols = probe.cols, rows = probe.rows, N = cols * rows;
-    const totalFrames = animated ? Math.max(2, Math.round(duration * HTMLExporter.BAKE_FPS)) : 1;
+    const totalFrames = animated ? Math.max(2, Math.round(duration * bakeFps)) : 1;
     const colors = new Uint8Array(totalFrames * N * 4);
     const hasMaskBase = maskMode !== 'tabloop' && maskMode !== 'none' && !!(probe.maskBase || probe.mask);
     const maskVals = hasMaskBase ? new Float32Array(totalFrames * N) : null;
@@ -145,7 +149,7 @@ class HTMLExporter {
       for (let i = 0; i < maskVals.length; i++) if (maskVals[i] > maskMax) maskMax = maskVals[i];
       if (!(maskMax > 0)) maskMax = 1;
       for (let i = 0; i < maskVals.length; i++) maskVals[i] = Math.max(0, maskVals[i]) / maskMax;
-      maskModel = await HTMLExporter._fitScalarModel(maskVals, totalFrames, cols, rows, duration, 0.035);
+      maskModel = await HTMLExporter._fitScalarModel(maskVals, totalFrames, cols, rows, duration, hi ? 0.008 : 0.035, hi);
     }
     if (dispVals) {
       // Same map as the mask (same file + framing): store it once.
@@ -170,7 +174,7 @@ class HTMLExporter {
         }
         dispSameAsMask = maxDiff <= 8 / 255 && sum / dispVals.length <= 1 / 255;
       }
-      if (!dispSameAsMask) dispModel = await HTMLExporter._fitScalarModel(dispVals, totalFrames, cols, rows, duration, 0.05);
+      if (!dispSameAsMask) dispModel = await HTMLExporter._fitScalarModel(dispVals, totalFrames, cols, rows, duration, hi ? 0.012 : 0.05, hi);
     }
     progress(0.86);
 
@@ -215,7 +219,7 @@ class HTMLExporter {
     meta.tex = { d: 1, gw: cols, gh: rows, K: 1, amp: 0 };
     let texBytes = new Uint8Array(0);
     if (probe.texReady) {
-      const model = await HTMLExporter._fitTextureModel(colors, totalFrames, cols, rows, valid, duration, HTMLExporter.TEXTURE_TOLERANCE, (x) => progress(0.86 + x * 0.12));
+      const model = await HTMLExporter._fitTextureModel(colors, totalFrames, cols, rows, valid, duration, hi ? 0.02 : HTMLExporter.TEXTURE_TOLERANCE, (x) => progress(0.86 + x * 0.12), hi);
       meta.tex = model.meta;
       texBytes = model.bytes;
     }
@@ -236,10 +240,10 @@ class HTMLExporter {
    * quantised to 32 levels, planar + temporal-delta coded for gzip. If no
    * candidate meets the tolerance, the most accurate one is used.
    */
-  static async _fitScalarModel(vals, F, cols, rows, duration, tol) {
+  static async _fitScalarModel(vals, F, cols, rows, duration, tol, hi = false) {
     const animated = F > 1 && !HTMLExporter._allFramesEqualF(vals, cols * rows, F);
-    const ds = [1, 2, 3, 4, 6, 8, 12];
-    const rates = animated ? [10, 6, 4, 3, 2, 1.5, 1, 0.5] : [0];
+    const ds = hi ? [1, 2, 3, 4] : [1, 2, 3, 4, 6, 8, 12];
+    const rates = animated ? (hi ? [30, 20, 15, 10, 6, 4, 3, 2] : [10, 6, 4, 3, 2, 1.5, 1, 0.5]) : [0];
     const cands = [];
     for (const d of ds) {
       let lastK = -1;
@@ -258,7 +262,7 @@ class HTMLExporter {
     // Smallest within tolerance; else smallest within 2x tolerance (noisy
     // sources); else the most accurate.
     const smallest = (lim) => cands.filter(c => c.err <= lim).sort((a, b) => a.size - b.size)[0];
-    const pick = smallest(tol) || smallest(tol * 2) || smallest(0.15) || cands.slice().sort((a, b) => a.err - b.err)[0];
+    const pick = smallest(tol) || smallest(tol * 2) || (hi ? null : smallest(0.15)) || cands.slice().sort((a, b) => a.err - b.err)[0];
     const m = pick.m;
     return { bytes: pick.enc, meta: { d: m.d, gw: m.gw, gh: m.gh, K: m.K } };
   }
@@ -344,10 +348,10 @@ class HTMLExporter {
    * `tol`; falls back to the most accurate candidate. Coarser keyframe rates
    * are only tried while the error is still within tolerance.
    */
-  static async _fitTextureModel(colors, F, cols, rows, valid, duration, tol, onStep) {
+  static async _fitTextureModel(colors, F, cols, rows, valid, duration, tol, onStep, hi = false) {
     const animated = F > 1 && !HTMLExporter._allFramesEqualF(colors, cols * rows * 4, F);
-    const ds = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24].filter(d => d === 1 || d <= Math.max(cols, rows));
-    const rates = animated ? [10, 7.5, 5, 4, 3, 2.5, 2, 1.5, 1, 0.75, 0.5, 0.35, 0.25] : [0];
+    const ds = (hi ? [1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24]).filter(d => d === 1 || d <= Math.max(cols, rows));
+    const rates = animated ? (hi ? [30, 20, 15, 10, 7.5, 5, 4, 3, 2] : [10, 7.5, 5, 4, 3, 2.5, 2, 1.5, 1, 0.75, 0.5, 0.35, 0.25]) : [0];
     const search = async (lim) => {
       let best = null, bestErr = null;
       for (let di = 0; di < ds.length; di++) {
@@ -374,7 +378,7 @@ class HTMLExporter {
     // falling back to the most accurate model.
     let found = await search(tol);
     if (!found.best) found = await search(tol * 2);
-    if (!found.best) found = await search(tol * 4);
+    if (!found.best && !hi) found = await search(tol * 4);
     const best = found.best, bestErr = found.bestErr;
     const pick = best || bestErr;
     const m = pick.model;
