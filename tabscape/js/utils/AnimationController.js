@@ -62,8 +62,20 @@ class AnimationController {
     this.setMotionEnabled(force === undefined ? !this.motionEnabled : !!force);
   }
 
-  setMotionEnabled(enabled) {
+  /** Set the timeline length to the film's length (still editable afterwards). */
+  matchDurationToFilm() {
+    if (typeof videoSync === 'undefined' || !videoSync || !videoSync.filmDuration) return;
+    const d = videoSync.filmDuration();
+    if (!(d > 0)) return;
+    this.duration = Math.max(0.5, Math.min(60, d));
+    this.currentTime = Math.min(this.currentTime, this.duration);
+    this._updateTimeUI();
+  }
+
+  setMotionEnabled(enabled, { matchDuration = true } = {}) {
+    const turningOn = !!enabled && !this.motionEnabled;
     this.motionEnabled = !!enabled;
+    if (turningOn && matchDuration) this.matchDurationToFilm();
     document.body.classList.toggle('motion-open', this.motionEnabled);
     document.dispatchEvent(new CustomEvent('motiontoggle', { detail: { enabled: this.motionEnabled } }));
     if (this._timelineEl) this._timelineEl.hidden = !this.motionEnabled;
@@ -202,7 +214,7 @@ class AnimationController {
       this._updateTimerButtons(key);
     });
     if (typeof motion.motionEnabled === 'boolean') {
-      this.setMotionEnabled(motion.motionEnabled);
+      this.setMotionEnabled(motion.motionEnabled, { matchDuration: false });
     } else {
       this._updateMotionButton();
     }
