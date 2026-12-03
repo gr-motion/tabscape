@@ -1396,6 +1396,11 @@ class ParameterPanel extends ParameterPanelBase {
     if (this._videoExporter) {
       this._videoExporter.cancel();
     }
+    // Reset the progress UI right away so Cancel always gives visible feedback.
+    const progressEl = document.getElementById('videoExportProgress');
+    const fillEl = document.getElementById('videoExportFill');
+    if (progressEl) progressEl.style.display = 'none';
+    if (fillEl) fillEl.style.width = '0%';
   }
 
   // ─── Interactive HTML export ─────────────────────────────────
