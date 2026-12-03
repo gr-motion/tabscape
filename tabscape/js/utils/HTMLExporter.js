@@ -45,6 +45,17 @@ class HTMLExporter {
   // Keys driven live in the HTML (Motion group) — never baked.
   static get EXCLUDED_MOTION_KEYS() { return ['loopTrim', 'loopDuration']; }
 
+  // Keyframed params that would change the baked grid layout: kept at their
+  // start value in the file.
+  static get GEOMETRY_KEYS() { return ['gridDensity', 'gridOffsetX', 'gridOffsetY', 'globalScale', 'globalCopyBlend']; }
+
+  // Uniforms the runtime sets itself; never replayed from the bake.
+  static get RUNTIME_UNIFORMS() {
+    return ['u_kf', 'u_kfTile', 'u_time', 'u_motionScaleMin', 'u_motionScaleMax', 'u_brightnessVariance',
+      'u_scaleHueRange', 'u_scaleHueShiftEnabled', 'u_atlasScale', 'u_cells', 'u_hasTexture', 'u_resolution',
+      'u_srcTexture', 'u_prevTexture', 'u_loopFade', 'u_frameBlend', 'u_zoom'];
+  }
+
   // Analysis sample rate. The exported file interpolates between keyframes,
   // so playback smoothness does not depend on it.
   static get BAKE_FPS() { return 10; }
@@ -53,7 +64,7 @@ class HTMLExporter {
   // stays under it wins. Mask / displacement use their own tolerances.
   static get TEXTURE_TOLERANCE() { return 0.09; }
 
-  async export({ includeMask = true, includeDisplacement = true, quality = 'compact', loop = true } = {}) {
+  async export({ includeTexture = true, includeMask = true, includeDisplacement = true, quality = 'compact', loop = true } = {}) {
     this._cancelled = false;
     // 'high': 30 fps bake, a keyframe per baked frame allowed, tight tolerances
     // (finer texture/mask grid, bigger file). 'compact': smallest file that looks right.
@@ -130,6 +141,7 @@ class HTMLExporter {
     let motionEnded = false;
     const endMotion = () => { if (motionCtx && !motionEnded) { motionEnded = true; helper._endMotionExport(motionCtx); } };
     let bakeOk = false;
+    const uniformFrames = [];
     const videoSamplers = [sampler, mSampler, dSampler].filter((sm, i, arr) => sm && sm.hasVideo && sm.hasVideo() && arr.indexOf(sm) === i);
     const saved = videoSamplers.map(sm => ({ sm, t: sm.video.elt.currentTime, playing: !sm.video.elt.paused }));
     const seekSampler = (sm, t) => new Promise((resolve) => {
@@ -171,6 +183,8 @@ class HTMLExporter {
         const bake = f === 0 && totalFrames === 1 ? probe : renderer.bakeHTMLFrame();
         if (!bake || bake.cols * bake.rows !== N) throw new Error('Grid changed during export');
         colors.set(bake.rgba, f * N * 4);
+        // Colour-pipeline uniforms follow keyframes too: record them per frame
+        if (timeline) uniformFrames.push(renderer.snapshotUniforms());
         if (maskVals) maskVals.set(bake.maskBase || bake.mask, f * N);
         if (dispVals && bake.disp) dispVals.set(bake.disp.raw, f * N);
         progress((f + 1) / totalFrames * 0.8);
@@ -242,7 +256,7 @@ class HTMLExporter {
       offsetX: probe.offsetX, offsetY: probe.offsetY,
       layoutW: probe.layoutW, layoutH: probe.layoutH,
       canvasW: p.width, canvasH: p.height,
-      hasTexture: !!probe.texReady,
+      hasTexture: !!probe.texReady && includeTexture,
       duration, maskMode, maskMax,
       loop: loop !== false,
       timeline,
@@ -260,6 +274,7 @@ class HTMLExporter {
       textures,
       state: HTMLExporter._primitiveState(stateManager.getAll()),
       motion: this._serializeMotion(timeline),
+      uniformTracks: timeline ? HTMLExporter._uniformTracks(uniformFrames) : null,
     };
     endMotion(); // playhead / loop duration back to what the user had
     const bg = data.state.backgroundColor;
@@ -271,7 +286,7 @@ class HTMLExporter {
     const fixedParts = [valid, maskModel && maskModel.bytes, dispModel && dispModel.bytes].filter(Boolean);
     meta.tex = { d: 1, gw: cols, gh: rows, K: 1, amp: 0 };
     let texBytes = new Uint8Array(0);
-    if (probe.texReady) {
+    if (probe.texReady && includeTexture) {
       const model = await HTMLExporter._fitTextureModel(colors, totalFrames, cols, rows, valid, duration, hi ? 0.02 : HTMLExporter.TEXTURE_TOLERANCE, (x) => progress(0.86 + x * 0.12), hi);
       meta.tex = model.meta;
       texBytes = model.bytes;
@@ -601,7 +616,10 @@ vec4 sampleSourceTexture(vec2 uv) {
     const tracks = [];
     ac.registry.forEach((meta, key) => {
       const param = meta && meta.parameter;
-      if (!param || param.group !== 'Motion') return;
+      if (!param) return;
+      // Live-driven Motion params always; in timeline mode every keyframed
+      // param (the runtime reads them from state), except grid geometry.
+      if (param.group !== 'Motion' && (!timeline || HTMLExporter.GEOMETRY_KEYS.includes(key))) return;
       if (HTMLExporter.EXCLUDED_MOTION_KEYS.includes(key)) return;
       const frames = ac.keyframes[key];
       if (!ac.keyframingEnabled[key] || !Array.isArray(frames) || frames.length === 0) return;
@@ -614,6 +632,22 @@ vec4 sampleSourceTexture(vec2 uv) {
     if (tracks.length === 0 && !timeline) return null;
     // Timeline files always replay from 0
     return { duration: ac.duration, currentTime: timeline ? 0 : ac.currentTime, tracks };
+  }
+
+  /** Uniforms that change over the baked timeline frames -> { name: { k, f: [values per frame] } }. */
+  static _uniformTracks(frames) {
+    if (!frames || frames.length < 2) return null;
+    const skip = new Set(HTMLExporter.RUNTIME_UNIFORMS);
+    const out = {};
+    const first = frames[0];
+    for (const name of Object.keys(first)) {
+      if (skip.has(name) || first[name].k === 'i' && /Texture|Lut|Tex$|sdf/i.test(name)) continue;
+      const a = JSON.stringify(first[name].v);
+      if (!frames.some(fr => fr[name] && JSON.stringify(fr[name].v) !== a)) continue;
+      const round = (v) => Array.isArray(v) ? v.map(x => Math.round(x * 1e4) / 1e4) : Math.round(v * 1e4) / 1e4;
+      out[name] = { k: first[name].k, f: frames.map(fr => round(fr[name] ? fr[name].v : first[name].v)) };
+    }
+    return Object.keys(out).length ? out : null;
   }
 
   static _primitiveState(all) {

@@ -499,6 +499,25 @@
     return k[k.length - 1].value;
   };
   let motionTime = motion ? (motion.currentTime || 0) : 0;
+  // Colour-pipeline uniforms baked per frame along the timeline (keyframed
+  // texture / colour settings): linear between baked frames.
+  const UT = D.uniformTracks;
+  const applyUniformTracks = () => {
+    if (!UT || !motion || !(motion.duration > 0)) return;
+    for (const name in UT) {
+      const tr = UT[name], F = tr.f.length;
+      const fp = Math.min(F - 1, Math.max(0, motionTime / motion.duration * F));
+      const i0 = Math.floor(fp), i1 = Math.min(F - 1, i0 + 1), t = fp - i0;
+      const a = tr.f[i0], b = tr.f[i1];
+      const l = gl.getUniformLocation(prog, name); if (!l) continue;
+      if (tr.k === 'i') { gl.uniform1i(l, a); continue; }
+      const v = Array.isArray(a) ? a.map((x, j) => x + (b[j] - x) * t) : a + (b - a) * t;
+      if (tr.k === 'f') gl.uniform1f(l, v);
+      else if (tr.k === 'f2') gl.uniform2fv(l, v);
+      else if (tr.k === 'f3') gl.uniform3fv(l, v);
+      else if (tr.k === 'f4') gl.uniform4fv(l, v);
+    }
+  };
   const applyMotion = () => {
     if (!motion) return;
     for (const tr of motion.tracks) state[tr.key] = sampleTrack(tr, motionTime);
@@ -597,6 +616,7 @@
   const loopOn = M.loop !== false;
   let last = performance.now(), texTime = 0, evoPhase = 0;
   applyMotion();
+  applyUniformTracks();
   setMode(state.effectMode === 'attractor' ? 'attractor' : 'ripple');
 
   // Small public handle: tweak motion params live, e.g. tabscape.state.cursorRadius = 400
@@ -610,6 +630,7 @@
       if (motion && motion.duration > 0) {
         motionTime = loopOn ? (motionTime + dt) % motion.duration : Math.min(motion.duration, motionTime + dt);
         applyMotion();
+        applyUniformTracks();
         const wanted = state.effectMode === 'attractor' ? 'attractor' : 'ripple';
         if (wanted !== activeModeName) setMode(wanted);
       }
