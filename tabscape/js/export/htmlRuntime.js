@@ -193,7 +193,24 @@
   }
   // Unit 0 = texture keyframe atlas (LINEAR = bilinear between texels)
   makeTex(0, gl.LINEAR);
-  if (atlas) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, TX.gw, TX.gh * TX.K, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+  // Keyframes go in a grid of tiles so long / 30 fps exports stay inside
+  // MAX_TEXTURE_SIZE (one tall column of K frames overflowed it -> grey).
+  const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+  const tilesX = Math.max(1, Math.min(TX.K, Math.floor(maxTex / TX.gw), Math.ceil(Math.sqrt(TX.K * TX.gh / TX.gw))));
+  const tilesY = Math.ceil(TX.K / tilesX);
+  if (atlas) {
+    const AW = TX.gw * tilesX, AH = TX.gh * tilesY;
+    if (AW > maxTex || AH > maxTex) console.warn('Tabscape: texture atlas ' + AW + 'x' + AH + ' exceeds GPU limit ' + maxTex);
+    const tiled = new Uint8Array(AW * AH * 4);
+    for (let k = 0; k < TX.K; k++) {
+      const x0 = (k % tilesX) * TX.gw, y0 = Math.floor(k / tilesX) * TX.gh;
+      for (let y = 0; y < TX.gh; y++) {
+        const src = (k * T + y * TX.gw) * 4;
+        tiled.set(atlas.subarray(src, src + TX.gw * 4), ((y0 + y) * AW + x0) * 4);
+      }
+    }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, AW, AH, 0, gl.RGBA, gl.UNSIGNED_BYTE, tiled);
+  }
   makeTex(9, gl.NEAREST);
   gl.uniform1i(uloc('u_srcTexture'), 0);
   gl.uniform1i(uloc('u_prevTexture'), 9);
@@ -201,6 +218,7 @@
   gl.uniform1f(uloc('u_frameBlend'), 1);
   gl.uniform2f(uloc('u_atlasScale'), cols / (TX.d * TX.gw), rows / (TX.d * TX.gh));
   gl.uniform2f(uloc('u_cells'), cols, rows);
+  gl.uniform4f(uloc('u_kfTile'), tilesX, tilesY, TX.gw, TX.gh);
   gl.uniform1i(uloc('u_hasTexture'), M.hasTexture ? 1 : 0);
   gl.uniform2f(uloc('u_resolution'), M.canvasW, M.canvasH);
 
