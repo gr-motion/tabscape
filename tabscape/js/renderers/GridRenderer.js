@@ -122,7 +122,9 @@ class GridRenderer {
     const sp = cubeH * 0.1;
     const rows = Math.ceil(layoutH / (cubeH + sp)) + 1;
     const s = coreOnly ? 1 : this._getGlobalScale(state);
-    const tiled = s < 0.999;
+    // Copy Blend 0 = a single composition, no repeated copies around it.
+    const copyBlend = parseFloat(state.globalCopyBlend ?? 20);
+    const tiled = s < 0.999 && !(copyBlend <= 0);
     let padL = 0, padR = 0, padT = 0, padB = 0;
     if (tiled) {
       const stepX = cubeW + sp, stepY = cubeH + sp;
