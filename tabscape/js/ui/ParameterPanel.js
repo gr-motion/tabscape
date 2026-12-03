@@ -1140,7 +1140,11 @@ class ParameterPanel extends ParameterPanelBase {
     };
     const htmlMaskToggle = makeExportToggle('exportHtmlMask');
     const htmlDispToggle = makeExportToggle('exportHtmlDisplacement');
-    this._htmlExportToggles = { mask: htmlMaskToggle, displacement: htmlDispToggle };
+    const htmlQualitySelect = document.createElement('select');
+    htmlQualitySelect.id = 'exportHtmlQuality';
+    htmlQualitySelect.className = 'parameter__select';
+    htmlQualitySelect.innerHTML = '<option value="compact">Compact (10 fps)</option><option value="high">High (30 fps)</option>';
+    this._htmlExportToggles = { mask: htmlMaskToggle, displacement: htmlDispToggle, quality: htmlQualitySelect };
 
     const closeSettingsPopup = () => {
       // Move the selects back to the hidden host so id lookups still resolve.
@@ -1188,6 +1192,8 @@ class ParameterPanel extends ParameterPanelBase {
       // HTML: choose which effects go into the file
       let htmlRows = 0;
       if (formatSelect.value === 'html') {
+        const qRow = makeRow('Quality', htmlQualitySelect);
+        if (qRow) { settingsPopup.appendChild(qRow); htmlRows++; }
         for (const [labelText, toggle] of [['Mask', htmlMaskToggle], ['Displacement', htmlDispToggle]]) {
           const row = document.createElement('label');
           row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:calc(14px * var(--s));cursor:pointer;';
@@ -1433,6 +1439,7 @@ class ParameterPanel extends ParameterPanelBase {
       const html = await exporter.export({
         includeMask: toggles.mask ? toggles.mask.checked : true,
         includeDisplacement: toggles.displacement ? toggles.displacement.checked : true,
+        quality: toggles.quality ? toggles.quality.value : 'compact',
       });
       const blob = new Blob([html], { type: 'text/html' });
       const url = URL.createObjectURL(blob);
