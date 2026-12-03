@@ -53,7 +53,7 @@ class HTMLExporter {
   // stays under it wins. Mask / displacement use their own tolerances.
   static get TEXTURE_TOLERANCE() { return 0.09; }
 
-  async export({ includeMask = true, includeDisplacement = true, quality = 'compact' } = {}) {
+  async export({ includeMask = true, includeDisplacement = true, quality = 'compact', loop = true } = {}) {
     this._cancelled = false;
     // 'high': 30 fps bake, a keyframe per baked frame allowed, tight tolerances
     // (finer texture/mask grid, bigger file). 'compact': smallest file that looks right.
@@ -89,11 +89,21 @@ class HTMLExporter {
     let animated = texVideo || maskDur > 0 || dispDur > 0;
     let duration = durationBase;
 
+    // Animation mode: the file replays the timeline (0 -> end) exactly as the
+    // preview shows it. Texture, mask and displacement are baked frame by frame
+    // with the timeline playhead (keyframes + timeline-driven videos) applied.
+    const ac = this.animationController;
+    const timeline = !!(ac && ac.motionEnabled && ac.duration > 0);
+    if (timeline) {
+      duration = ac.duration;
+      animated = true;
+    }
+
     // Locked videos (padlocks) play as one group in the app: same rate, shared
     // clock, wrapped to the shortest one. Bake them the same way so mask,
     // texture and displacement stay in step in the file.
     let syncGroup = null, syncRate = 1, syncPeriod = 0;
-    if (typeof videoSync !== 'undefined' && videoSync && videoSync._group) {
+    if (!timeline && typeof videoSync !== 'undefined' && videoSync && videoSync._group) {
       const used = [texVideo ? sampler : null, mSampler, dSampler].filter(Boolean);
       const g = videoSync._group().filter(m => used.includes(m.sampler));
       if (g.length >= 2) {
@@ -115,7 +125,11 @@ class HTMLExporter {
     const dispVals = (includeDisplacement && probe.disp) ? new Float32Array(totalFrames * N) : null;
 
     // ── Bake: texture colours, image-mask values, displacement map values ──
-    const helper = new VideoExporter({ p5Instance: renderer.p, renderer, imageSampler: sampler });
+    const helper = new VideoExporter({ p5Instance: renderer.p, renderer, imageSampler: sampler, animationController: timeline ? ac : null });
+    const motionCtx = timeline ? helper._beginMotionExport(duration) : null;
+    let motionEnded = false;
+    const endMotion = () => { if (motionCtx && !motionEnded) { motionEnded = true; helper._endMotionExport(motionCtx); } };
+    let bakeOk = false;
     const videoSamplers = [sampler, mSampler, dSampler].filter((sm, i, arr) => sm && sm.hasVideo && sm.hasVideo() && arr.indexOf(sm) === i);
     const saved = videoSamplers.map(sm => ({ sm, t: sm.video.elt.currentTime, playing: !sm.video.elt.paused }));
     const seekSampler = (sm, t) => new Promise((resolve) => {
@@ -132,7 +146,13 @@ class HTMLExporter {
       for (let f = 0; f < totalFrames; f++) {
         if (this._cancelled) throw new Error('cancelled');
         const t = (f / totalFrames) * duration;
-        if (totalFrames > 1) {
+        if (timeline) {
+          helper._applyMotionExportTime(t, duration);
+          helper._syncRendererSmoothState();
+          if (typeof videoSync !== 'undefined' && videoSync) {
+            for (const { sampler: sm, time } of videoSync.exportTimes(t)) await seekSampler(sm, time);
+          }
+        } else if (totalFrames > 1) {
           const grouped = new Set();
           if (syncGroup) {
             // One shared clock for every locked video (same as VideoSync)
@@ -156,8 +176,10 @@ class HTMLExporter {
         progress((f + 1) / totalFrames * 0.8);
         await new Promise(r => setTimeout(r, 0));
       }
+      bakeOk = true;
     } finally {
       renderer._exportInProgress = false;
+      if (!bakeOk) endMotion();
       for (const { sm, t, playing } of saved) {
         if (sm === sampler) await helper._seekAndWait(t); else await seekSampler(sm, t);
         if (playing) sm.video.elt.play().catch(() => {});
@@ -205,7 +227,8 @@ class HTMLExporter {
     }
     progress(0.86);
 
-    // ── Colour pipeline from a normal live render ──
+    // ── Colour pipeline from a normal live render (timeline at its start) ──
+    if (timeline) { helper._applyMotionExportTime(0, duration); helper._syncRendererSmoothState(); }
     renderer.render();
     const uniforms = renderer.snapshotUniforms();
     const textures = HTMLExporter._neededLookupTextures(renderer, uniforms);
@@ -221,6 +244,8 @@ class HTMLExporter {
       canvasW: p.width, canvasH: p.height,
       hasTexture: !!probe.texReady,
       duration, maskMode, maskMax,
+      loop: loop !== false,
+      timeline,
       maskModel: maskModel ? maskModel.meta : null,
       maskViewport: probe.maskViewport || null,
       disp: dispVals ? { dx: probe.disp.dx, dy: probe.disp.dy, ds: probe.disp.ds, radius: probe.disp.radius, sameAsMask: dispSameAsMask } : null,
@@ -234,8 +259,9 @@ class HTMLExporter {
       uniforms,
       textures,
       state: HTMLExporter._primitiveState(stateManager.getAll()),
-      motion: this._serializeMotion(),
+      motion: this._serializeMotion(timeline),
     };
+    endMotion(); // playhead / loop duration back to what the user had
     const bg = data.state.backgroundColor;
     const buildBundle = async () => HTMLExporter._bytesToB64(await HTMLExporter._gzip(new TextEncoder().encode(
       'window.__TABSCAPE__=' + JSON.stringify(data) + ';\n' +
@@ -566,7 +592,7 @@ vec4 sampleSourceTexture(vec2 uv) {
   }
 
   /** Motion-group keyframe tracks, only when motion mode is on. */
-  _serializeMotion() {
+  _serializeMotion(timeline = false) {
     const ac = this.animationController;
     if (!ac || !ac.motionEnabled) return null;
     const tracks = [];
@@ -582,8 +608,9 @@ vec4 sampleSourceTexture(vec2 uv) {
         keyframes: frames.map(kf => ({ time: kf.time, value: kf.value, easing: kf.easing || 'linear' })),
       });
     });
-    if (tracks.length === 0) return null;
-    return { duration: ac.duration, currentTime: ac.currentTime, tracks };
+    if (tracks.length === 0 && !timeline) return null;
+    // Timeline files always replay from 0
+    return { duration: ac.duration, currentTime: timeline ? 0 : ac.currentTime, tracks };
   }
 
   static _primitiveState(all) {
