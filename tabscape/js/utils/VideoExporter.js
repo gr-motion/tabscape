@@ -90,39 +90,44 @@ class VideoExporter {
     if (gfx.pixelDensity) gfx.pixelDensity(1); // 1:1 pixels — selected size = file size
     const sourceCanvas = gfx.canvas || gfx.elt;
 
-    // Worker pool: PNG-encode in parallel off the main thread.
-    const poolSize = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
-    const pool = new PngEncoderPool(poolSize);
-
-    // Cap in-flight work so GPU/memory don't blow up while workers catch up.
-    const maxInFlight = poolSize * 2;
+    // Encode with canvas.toBlob (snapshots the canvas synchronously, encodes
+    // off the main thread). The old worker pool could stall silently.
+    const log = (...a) => console.log('[PNG export]', ...a);
+    const withTimeout = (promise, ms, what) => Promise.race([
+      promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Timed out: ' + what)), ms)),
+    ]);
+    log('start', { totalFrames, width, height, dirHandle: !!dirHandle });
+    const maxInFlight = 4;
     const inFlight = new Set();
     let completed = 0;
     let writeError = null;
 
-    // Pre-roll one full loop so push offsets and ripples reach periodic steady state
-    this._preRoll(totalFrames, frameDuration, duration);
-    this._prepareFirstExportFrame(duration);
-
     try {
+      // Pre-roll one full loop so push offsets and ripples reach periodic steady state
+      log('pre-roll');
+      this._preRoll(totalFrames, frameDuration, duration);
+      this._prepareFirstExportFrame(duration);
+
       for (let i = 0; i < totalFrames; i++) {
         if (this._cancelled || writeError) break;
 
         const exportTime = Math.min(i * frameDuration, duration - 0.001);
         const time = frozenTime != null ? frozenTime : this._getSamplerTimeForExport(exportTime);
+        if (i === 0) log('seeking frame 0');
         await this._seekAndWait(time);
 
         this._applyMotionExportTime(exportTime, duration);
         this._advanceExportFrame(frameDuration);
         this.renderer.updateForExport(frameDuration);
+        if (i === 0) log('rendering frame 0');
         this._renderFrameToGraphics(gfx, width, height, true);
+        if (i === 0) log('encoding frame 0');
 
-        // Snapshot the rendered frame as a transferable bitmap (cheap, GPU-side).
-        const bitmap = await createImageBitmap(sourceCanvas);
         const name = `frame_${String(i).padStart(padLen, '0')}.png`;
 
-        // Encode in worker, then stream to disk (or stash in JSZip).
-        const job = pool.encode(bitmap)
+        // toBlob captures the canvas now; encode + write continue in the background.
+        const job = withTimeout(this._canvasToBlob(sourceCanvas, 'image/png'), 20000, 'PNG encode')
           .then(async (blob) => {
             if (dirHandle) {
               const fh = await dirHandle.getFileHandle(name, { create: true });
@@ -159,7 +164,6 @@ class VideoExporter {
       console.error('PNG sequence export failed:', err);
       if (this.onError) this.onError(err);
     } finally {
-      pool.terminate();
       gfx.remove();
       this._stopExportClock();
       this._endMotionExport(motionCtx);
