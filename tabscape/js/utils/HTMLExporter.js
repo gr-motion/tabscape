@@ -83,10 +83,27 @@ class HTMLExporter {
     const mSampler = (maskMode !== 'tabloop' && maskMode !== 'none' && typeof maskSampler !== 'undefined') ? maskSampler : null;
     const dSampler = (includeDisplacement && typeof displaceSampler !== 'undefined' && displaceSampler && displaceSampler.hasImage && displaceSampler.hasImage()) ? displaceSampler : null;
     const maskDur = vidDur(mSampler), dispDur = vidDur(dSampler);
-    const duration = texVideo && parseFloat(state.loopDuration) > 0
+    const durationBase = texVideo && parseFloat(state.loopDuration) > 0
       ? parseFloat(state.loopDuration)
       : (Math.max(maskDur, dispDur) || 10);
-    const animated = texVideo || maskDur > 0 || dispDur > 0;
+    let animated = texVideo || maskDur > 0 || dispDur > 0;
+    let duration = durationBase;
+
+    // Locked videos (padlocks) play as one group in the app: same rate, shared
+    // clock, wrapped to the shortest one. Bake them the same way so mask,
+    // texture and displacement stay in step in the file.
+    let syncGroup = null, syncRate = 1, syncPeriod = 0;
+    if (typeof videoSync !== 'undefined' && videoSync && videoSync._group) {
+      const used = [texVideo ? sampler : null, mSampler, dSampler].filter(Boolean);
+      const g = videoSync._group().filter(m => used.includes(m.sampler));
+      if (g.length >= 2) {
+        syncGroup = g;
+        syncRate = Math.max(0.01, videoSync._rate(g)) || 1;
+        syncPeriod = Math.min(...g.map(m => m.duration));
+        duration = syncPeriod / syncRate;
+        animated = true;
+      }
+    }
 
     const probe = renderer.bakeHTMLFrame();
     if (!probe) throw new Error('Renderer is not ready');
@@ -116,9 +133,19 @@ class HTMLExporter {
         if (this._cancelled) throw new Error('cancelled');
         const t = (f / totalFrames) * duration;
         if (totalFrames > 1) {
-          if (texVideo) await helper._seekAndWait(helper._getSamplerTimeForExport(t));
+          const grouped = new Set();
+          if (syncGroup) {
+            // One shared clock for every locked video (same as VideoSync)
+            const tg = (t * syncRate) % syncPeriod;
+            for (const m of syncGroup) {
+              grouped.add(m.sampler);
+              if (m.sampler === sampler) await helper._seekAndWait(tg);
+              else await seekSampler(m.sampler, tg);
+            }
+          }
+          if (texVideo && !grouped.has(sampler)) await helper._seekAndWait(helper._getSamplerTimeForExport(t));
           for (const sm of [mSampler, dSampler]) {
-            if (sm && sm !== sampler && sm.hasVideo && sm.hasVideo()) await seekSampler(sm, t % vidDur(sm));
+            if (sm && sm !== sampler && !grouped.has(sm) && sm.hasVideo && sm.hasVideo()) await seekSampler(sm, t % vidDur(sm));
           }
         }
         const bake = f === 0 && totalFrames === 1 ? probe : renderer.bakeHTMLFrame();
