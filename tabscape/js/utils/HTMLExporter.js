@@ -536,6 +536,7 @@ class HTMLExporter {
     const re = /vec4 sampleSourceTexture\(vec2 uv\) \{[\s\S]*?\n\}/;
     if (!re.test(src)) throw new Error('Shader layout changed (sampleSourceTexture)');
     return src.replace(re, `uniform vec4 u_kf;
+uniform vec4 u_kfTile; // tilesX, tilesY, tile w, tile h
 uniform vec2 u_atlasScale;
 uniform vec2 u_cells;
 uniform float u_time;
@@ -546,7 +547,9 @@ float tsHash(vec3 p) {
 }
 vec3 tsKey(float k, vec2 a) {
   k = mod(k, u_kf.x);
-  return texture(u_srcTexture, vec2(a.x, (k + clamp(a.y, 0.5 / u_kf.z, 1.0 - 0.5 / u_kf.z)) / u_kf.x)).rgb;
+  float kx = mod(k, u_kfTile.x), ky = floor(k / u_kfTile.x);
+  vec2 inTile = clamp(a, 0.5 / u_kfTile.zw, 1.0 - 0.5 / u_kfTile.zw);
+  return texture(u_srcTexture, (vec2(kx, ky) + inTile) / u_kfTile.xy).rgb;
 }
 vec4 sampleSourceTexture(vec2 uv) {
   vec2 a = uv * u_atlasScale;
