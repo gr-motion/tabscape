@@ -586,6 +586,7 @@ class VideoExporter {
   }
 
   _getSamplerTimeForExport(exportTime) {
+    this._lastExportTime = exportTime;
     if (!this.sampler || !this.sampler.hasVideo || !this.sampler.hasVideo()) return 0;
     const videoDuration = this.sampler.getVideoDuration();
     if (!(videoDuration > 0 && isFinite(videoDuration))) return 0;
@@ -670,7 +671,24 @@ class VideoExporter {
 
       el.addEventListener('seeked', onSeeked);
       el.currentTime = time;
-    });
+    }).then(() => this._seekAuxVideos());
+  }
+
+  /** Animation mode: mask / displacement videos follow the same timeline time as the texture. */
+  async _seekAuxVideos() {
+    if (!this._hasActiveMotionTimeline() || typeof videoSync === 'undefined' || !videoSync) return;
+    if (this._lastExportTime == null) return;
+    for (const { sampler, time } of videoSync.exportTimes(this._lastExportTime)) {
+      if (sampler === this.sampler || !sampler.video || !sampler.video.elt) continue;
+      const el = sampler.video.elt;
+      el.pause();
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(timer); el.removeEventListener('seeked', done); sampler.prepareFrameForExport(); resolve(); };
+        const timer = setTimeout(done, 5000);
+        el.addEventListener('seeked', done);
+        el.currentTime = time;
+      });
+    }
   }
 
   /**
