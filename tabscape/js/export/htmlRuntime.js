@@ -48,9 +48,12 @@
   // Per-cell value at loop time `time` (bilinear in space, linear in time) -> out[]
   const sampleScalar = (mm, time, scale, out) => {
     const { d, gw, gh, K, data } = mm, T = gw * gh;
-    let kp = K > 1 ? (time % M.duration) / M.duration * K - 0.5 : 0;
+    // Loop off: hold the first / last keyframe instead of wrapping into the other end
+    const once = M.loop === false;
+    let kp = K > 1 ? (once ? Math.min(time, M.duration) : time % M.duration) / M.duration * K - 0.5 : 0;
+    if (once) kp = Math.max(0, Math.min(K - 1, kp));
     let k0 = Math.floor(kp); const kt = K > 1 ? kp - k0 : 0;
-    k0 = ((k0 % K) + K) % K; const k1 = (k0 + 1) % K, o0 = k0 * T, o1 = k1 * T;
+    k0 = ((k0 % K) + K) % K; const k1 = once ? Math.min(K - 1, k0 + 1) : (k0 + 1) % K, o0 = k0 * T, o1 = k1 * T;
     const sc = scale / 31;
     for (let r = 0; r < rows; r++) {
       const fy = Math.min(gh - 1, Math.max(0, (r + 0.5) / d - 0.5)), y0 = Math.floor(fy), y1 = Math.min(gh - 1, y0 + 1), ty = fy - y0;
@@ -640,14 +643,20 @@
       updatePhysics(dt);
       texTime += dt;
       // Loop off: texture / mask / displacement stop on their last frame
-      if (!loopOn && M.duration > 0) texTime = Math.min(texTime, M.duration - 0.001);
+      if (!loopOn && M.duration > 0) texTime = Math.min(texTime, M.duration);
       evoPhase += dt * Math.max(0, Math.min(1, parseFloat(state.maskNoiseEvolutionSpeed) || 0));
     }
 
     // Texture model time: keyframe k is centred at (k + 0.5) / K of the loop.
     if (TX.K > 1) {
-      let kp = (texTime % M.duration) / M.duration * TX.K - 0.5;
-      kp = ((kp % TX.K) + TX.K) % TX.K;
+      let kp;
+      if (loopOn) {
+        kp = (texTime % M.duration) / M.duration * TX.K - 0.5;
+        kp = ((kp % TX.K) + TX.K) % TX.K;
+      } else {
+        // Loop off: clamp to the first..last keyframe (no wrap to frame 0 at the end)
+        kp = Math.max(0, Math.min(TX.K - 1, Math.min(texTime, M.duration) / M.duration * TX.K - 0.5));
+      }
       gl.uniform4f(uloc('u_kf'), TX.K, kp, TX.gh, TX.amp);
     } else {
       gl.uniform4f(uloc('u_kf'), 1, 0, TX.gh, TX.amp);
