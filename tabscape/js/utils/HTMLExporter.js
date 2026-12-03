@@ -35,6 +35,7 @@ class HTMLExporter {
       'js/utils/SimplexNoise.js',
       'js/utils/SpringPhysics.js',
       'js/utils/CursorTracker.js',
+      'js/utils/WorldTiling.js',
       'js/utils/RippleManager.js',
       'js/modes/BaseMode.js',
       'js/modes/RippleMode.js',
