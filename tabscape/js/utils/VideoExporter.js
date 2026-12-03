@@ -56,7 +56,10 @@ class VideoExporter {
       try {
         dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
       } catch (e) {
-        if (e && e.name === 'AbortError') return; // user cancelled
+        if (e && e.name === 'AbortError') { // user dismissed the picker
+          if (this.onComplete) this.onComplete(); // reset progress UI
+          return;
+        }
         console.warn('Directory picker failed, falling back to zip:', e);
       }
     }
@@ -144,7 +147,8 @@ class VideoExporter {
       }
 
       // Drain remaining encodes/writes.
-      await Promise.all(inFlight);
+      if (this._cancelled) await Promise.race([Promise.allSettled([...inFlight]), new Promise(r => setTimeout(r, 2000))]);
+      else await Promise.all(inFlight);
       if (writeError) throw writeError;
 
       if (zip && !this._cancelled) {
@@ -744,6 +748,15 @@ class PngEncoderPool {
     this._nextId = 0;
     for (let i = 0; i < size; i++) {
       const w = new Worker(url);
+      w.onerror = (e) => {
+        // Worker crashed / failed to load: fail every pending job instead of hanging.
+        const err = new Error('PNG worker error: ' + ((e && e.message) || 'unknown'));
+        for (const slot of this._pending.values()) slot.reject(err);
+        this._pending.clear();
+        this._idle.push(w);
+        const next = this._waiters.shift();
+        if (next) next();
+      };
       w.onmessage = (e) => {
         const { id, blob, error } = e.data;
         const slot = this._pending.get(id);
@@ -761,8 +774,9 @@ class PngEncoderPool {
   }
 
   async _acquire() {
-    if (this._idle.length) return this._idle.pop();
-    await new Promise(r => this._waiters.push(r));
+    while (!this._idle.length) {
+      await new Promise(r => this._waiters.push(r));
+    }
     return this._idle.pop();
   }
 
