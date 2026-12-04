@@ -35,6 +35,8 @@ const PARAMETER_CONFIG = [
     min: 25,
     max: 100,
     step: 1,
+    // Keyframe playback is not snapped to the slider step, so zoom animates smoothly.
+    keyframeStep: 0,
     defaultValue: 100
   },
   {

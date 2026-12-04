@@ -153,6 +153,8 @@ class SliderParameter extends Parameter {
     this.baseMin = this.min;
     this.baseMax = this.max;
     this.step = config.step ?? 1;
+    // Optional snap step for keyframe playback (0 = smooth); defaults to step.
+    this.keyframeStep = config.keyframeStep ?? null;
     this.valueLabels = config.valueLabels || null;
     this.valuePrefix = config.valuePrefix || '';
     this.valueSuffix = config.valueSuffix || '';
@@ -246,7 +248,14 @@ class SliderParameter extends Parameter {
     };
 
     slider.addEventListener('input', (e) => {
-      const val = parseFloat(e.target.value);
+      let val = parseFloat(e.target.value);
+      // Keyframe playback can land between slider steps; the range input
+      // snaps its value, so keep the exact one already set in state.
+      const ac = window.animationController;
+      if (ac && ac.isApplying) {
+        const exact = parseFloat(stateManager.get(this.id));
+        if (Number.isFinite(exact)) val = exact;
+      }
       valueInput.value = this.formatValue(val);
       this.setValue(val);
     });

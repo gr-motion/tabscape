@@ -626,7 +626,7 @@ vec4 sampleSourceTexture(vec2 uv) {
       if (!ac.keyframingEnabled[key] || !Array.isArray(frames) || frames.length === 0) return;
       tracks.push({
         key,
-        step: parseFloat(param.step) || 0,
+        step: Number.isFinite(parseFloat(param.keyframeStep)) ? parseFloat(param.keyframeStep) : (parseFloat(param.step) || 0),
         keyframes: frames.map(kf => ({ time: kf.time, value: kf.value, easing: kf.easing || 'linear' })),
       });
     });

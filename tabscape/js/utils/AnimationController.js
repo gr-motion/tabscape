@@ -785,8 +785,8 @@ class AnimationController {
 
   _applyValue(key, value) {
     const meta = this.registry.get(key);
-    if (meta && meta.parameter && meta.parameter.step) {
-      const step = meta.parameter.step;
+    const step = meta && meta.parameter ? this._getKeyframeStep(meta.parameter) : 0;
+    if (step && typeof value === 'number') {
       value = Math.round(value / step) * step;
     }
     this.isApplying = true;
@@ -973,6 +973,15 @@ class AnimationController {
       const nextValue = key ? value : this._readCurrentValue(inputKey);
       input.value = this._formatTrackValue(inputKey, nextValue);
     });
+  }
+
+  // Snap step for interpolated keyframe values: a parameter's keyframeStep
+  // (0 = no snapping, smooth), else its slider step.
+  _getKeyframeStep(param) {
+    const ks = parseFloat(param.keyframeStep);
+    if (Number.isFinite(ks)) return ks;
+    const st = parseFloat(param.step);
+    return Number.isFinite(st) ? st : 0;
   }
 
   _getStepPrecision(step) {
