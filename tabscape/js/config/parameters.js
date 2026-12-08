@@ -29,11 +29,11 @@ const PARAMETER_CONFIG = [
   {
     id: 'globalScale',
     label: 'Global Scale',
-    description: 'Zoom the whole composition out onto an infinite canvas. Texture, mask and auto motion repeat around it.',
+    description: 'Zoom the whole composition in or out. Zoomed out, it sits on an infinite canvas. Texture, mask and auto motion repeat around it.',
     group: 'Tabs',
     type: 'slider',
-    min: 25,
-    max: 100,
+    min: 40,
+    max: 120,
     step: 1,
     // Keyframe playback is not snapped to the slider step, so zoom animates smoothly.
     keyframeStep: 0,
